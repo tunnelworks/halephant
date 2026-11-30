@@ -190,6 +190,66 @@ fn pool_mode_default() {
     assert_eq!(pool.mode, cluster::pool::PoolMode::Transaction);
 }
 
+fn shutdown_timeout(value: &str) -> Result<Duration, ConfigError> {
+    let config = Config::parse(&format!(
+        r#"
+        [server]
+        shutdown_timeout = "{value}"
+    "#
+    ))?;
+    Ok(config.server.shutdown_timeout)
+}
+
+#[test]
+fn duration_accepted_forms() {
+    for (input, expected) in [
+        ("5s", Duration::from_secs(5)),
+        ("50ms", Duration::from_millis(50)),
+        ("10m", Duration::from_mins(10)),
+        ("1h", Duration::from_hours(1)),
+        ("1h30m", Duration::from_mins(90)),
+        ("1h 30m", Duration::from_mins(90)),
+        ("1.5h", Duration::from_mins(90)),
+    ] {
+        assert_eq!(shutdown_timeout(input).unwrap(), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn duration_rejected_forms() {
+    for input in ["1d", "2w", "0", "30m 1h", " 5s"] {
+        let result = shutdown_timeout(input);
+        assert!(
+            matches!(result, Err(ConfigError::Parse(_))),
+            "{input:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn pool_checkout_timeout_optional() {
+    let config = Config::parse(minimal_config()).unwrap();
+    let cluster = config.cluster.get("main").unwrap();
+    let pool = cluster.pool.get("mydb").unwrap();
+    assert_eq!(pool.checkout_timeout, None);
+
+    let config = Config::parse(
+        r#"
+        [cluster.main]
+        nodes = ["a:5432"]
+
+        [cluster.main.pool.mydb]
+        checkout_timeout = "2s"
+
+        [cluster.main.pool.mydb.user.alice]
+    "#,
+    )
+    .unwrap();
+    let cluster = config.cluster.get("main").unwrap();
+    let pool = cluster.pool.get("mydb").unwrap();
+    assert_eq!(pool.checkout_timeout, Some(Duration::from_secs(2)));
+}
+
 // ---------------------------------------------------------------------------
 // Validation errors
 // ---------------------------------------------------------------------------
