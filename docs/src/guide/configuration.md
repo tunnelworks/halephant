@@ -171,7 +171,10 @@ PostgreSQL parameters sent in the StartupMessage for this user's connections.
 
 ### Duration format
 
-Duration fields accept human-readable strings: `"5s"`, `"30s"`, `"5m"`, `"1h"`, `"1h30m"`.
+Duration fields accept human-readable strings such as `"5s"`, `"50ms"`, `"10m"`, `"1h"`, `"1h30m"`, and `"1.5h"`. The
+units are `h` for hours, `m` for minutes, `s` for seconds, `ms` for milliseconds, `us` for microseconds, and `ns` for
+nanoseconds. Write the units from the largest to the smallest, each at most once: `"1h 30m"` is valid, and `"30m 1h"`
+is an error. The hour is the largest unit, so a day is `"24h"`.
 
 ### Connection limits
 
