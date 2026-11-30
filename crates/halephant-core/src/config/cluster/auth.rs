@@ -7,7 +7,10 @@ pub struct AuthConfig {
     #[serde(default = "default_auth_query")]
     pub query: String,
 
-    #[serde(default = "default_auth_cache_ttl", with = "humantime_serde")]
+    #[serde(
+        default = "default_auth_cache_ttl",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub cache_ttl: Duration,
 }
 

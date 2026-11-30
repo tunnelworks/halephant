@@ -25,7 +25,10 @@ pub struct ClusterConfig {
     #[serde(default = "default_admin_database")]
     pub admin_database: String,
 
-    #[serde(default = "default_connect_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_connect_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub connect_timeout: Duration,
 
     #[serde(default)]

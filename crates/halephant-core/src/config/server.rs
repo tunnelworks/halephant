@@ -17,13 +17,19 @@ pub struct ServerConfig {
     #[serde(default)]
     pub workers: usize,
 
-    #[serde(default = "default_shutdown_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_shutdown_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub shutdown_timeout: Duration,
 
     /// Maximum time a client waits in the per-role wait queue when every
     /// candidate pool is at its `max_connections`. After this elapses,
     /// the checkout fails with a classified `checkout_timeout` error.
-    #[serde(default = "default_checkout_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_checkout_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub checkout_timeout: Duration,
 
     /// Maximum unique prepared statements tracked globally. Set to 0 for

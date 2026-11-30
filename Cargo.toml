@@ -18,7 +18,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
-humantime-serde = "1.1.1"
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 
 # Protocol & Parsing
 bytes = "1.11"

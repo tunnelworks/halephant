@@ -14,7 +14,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 chumsky = { workspace = true }
 futures-util = { workspace = true }
-humantime-serde = { workspace = true }
+jiff = { workspace = true }
 moka = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }

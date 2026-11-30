@@ -4,10 +4,16 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 pub struct TopologyConfig {
-    #[serde(default = "default_interval", with = "humantime_serde")]
+    #[serde(
+        default = "default_interval",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub interval: Duration,
 
-    #[serde(default = "default_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub timeout: Duration,
 }
 

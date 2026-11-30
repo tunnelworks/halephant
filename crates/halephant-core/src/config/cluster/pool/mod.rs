@@ -21,10 +21,16 @@ pub struct PoolConfig {
     #[serde(default = "default_pool_max_connections")]
     pub max_connections: ConnectionLimits,
 
-    #[serde(default = "default_idle_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "default_idle_timeout",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub idle_timeout: Duration,
 
-    #[serde(default = "default_max_lifetime", with = "humantime_serde")]
+    #[serde(
+        default = "default_max_lifetime",
+        with = "jiff::fmt::serde::unsigned_duration::required"
+    )]
     pub max_lifetime: Duration,
 
     /// Per-pool override of `[server] checkout_timeout`. When set, the
@@ -32,7 +38,7 @@ pub struct PoolConfig {
     /// for mixing latency-sensitive OLTP pools (short timeout) with
     /// analytics pools (long or no timeout) in the same halephant
     /// process.
-    #[serde(default, with = "humantime_serde")]
+    #[serde(default, with = "jiff::fmt::serde::unsigned_duration::optional")]
     pub checkout_timeout: Option<Duration>,
 
     #[serde(default)]
