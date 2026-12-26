@@ -7,9 +7,10 @@
 //! `AuthenticationSASLFinal` / `AuthenticationOk` envelopes around the
 //! responses).
 //!
-//! PBKDF2 is offloaded to the tokio blocking thread pool because PostgreSQL 15+
-//! defaults to 600,000 iterations — running that synchronously on an async
-//! worker would starve every other task on the same worker thread.
+//! PBKDF2 is offloaded to the tokio blocking thread pool because the server
+//! picks the iteration count. PostgreSQL defaults to 4,096, and
+//! `scram_iterations` can raise it — running a high count synchronously on an
+//! async worker would starve every other task on the same worker thread.
 //! `VerifierCache::try_get_with` additionally coalesces concurrent auth
 //! requests, so a cache miss under blocking PBKDF2 would freeze every pending
 //! authenticator waiting on the shared fetch.
@@ -79,9 +80,8 @@ pub async fn authenticate(
     };
 
     // Offload `handle_server_first` to the blocking pool: it runs PBKDF2 with
-    // a server-supplied iteration count (>=4096, often hundreds of thousands).
-    // Move the session in and back out so the trailing `handle_server_final`
-    // call still has access to the cached server key.
+    // a server-supplied iteration count. Move the session in and back out so
+    // the trailing `handle_server_final` call still has access to it.
     let (mut session, client_final) = tokio::task::spawn_blocking(move || {
         let mut s = session;
         let result = s.handle_server_first(&server_first);
