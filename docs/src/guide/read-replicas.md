@@ -13,9 +13,9 @@ Halephant detects read-only intent through two mechanisms:
 
 ::: info Note on SET
 A `SET` statement never routes. `SET TRANSACTION READ ONLY` runs after `BEGIN`, when the transaction already has its
-server. `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` and `SET default_transaction_read_only = on` change the
-session on that server, and the next transaction starts on a primary again. Use `BEGIN READ ONLY` or a read-only user
-instead.
+server. `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` and `SET default_transaction_read_only = on` end with
+their own transaction in transaction mode, and the next one starts on a primary again. Use `BEGIN READ ONLY` or a
+read-only user instead.
 :::
 
 ## Separate users
@@ -54,10 +54,9 @@ instead of letting the statement reach the replica. Intercepted statements:
 
 | Statement | Context |
 |-----------|---------|
-| `SET default_transaction_read_only = off` | User configured as read-only |
-| `SET default_transaction_read_only TO DEFAULT` | Resets to `off` (read-write) |
 | `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE` | Session routed to replica |
 | `SET TRANSACTION READ WRITE` | Inside a read-only transaction |
 | `BEGIN READ WRITE` | Session default is read-only |
 
-Connections on the primary are not affected.
+Every other statement reaches the replica, where PostgreSQL itself refuses to write. Connections on the primary are not
+affected.

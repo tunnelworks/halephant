@@ -28,6 +28,25 @@ checkout_timeout = "2s"     # per-pool override: fail fast for OLTP
 checkout_timeout = "5m"     # per-pool override: patient analytics clients
 ```
 
+## Statements without a client
+
+`max_connections` limits the connections that halephant holds, not the statements that PostgreSQL runs. When a client
+leaves in the middle of a statement, halephant closes the server connection, and the place goes to the next client.
+Halephant sends no cancel request, so PostgreSQL can finish the statement, as it does for a direct connection. Until
+then, PostgreSQL can run more statements than `max_connections`.
+
+PostgreSQL 14 and later can end such a statement and roll its work back. The setting `client_connection_check_interval`
+turns this check on. It is off by default, and you set it under the pool user:
+
+```toml [halephant.toml]
+[cluster.main.pool.myapp.user.myapp.parameters]
+options = { client_connection_check_interval = "10s" }
+```
+
+One kind of statement keeps its place: a statement that a driver sends through the extended query protocol in
+transaction mode, outside a transaction. Halephant holds the server connection until that statement ends, so the limit
+holds, and the check has no effect.
+
 ## Diagnosing contention
 
 **Queue state:** `GET /admin/queues` returns non-empty queues with depth and oldest wait duration.

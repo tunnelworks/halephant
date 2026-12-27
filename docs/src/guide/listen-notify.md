@@ -1,7 +1,8 @@
 # LISTEN/NOTIFY
 
-In transaction mode, server connections are shared between clients, so LISTEN subscriptions would be lost on checkin.
-The `listen_mode` setting controls how halephant handles this. In session mode, LISTEN/NOTIFY works naturally.
+In transaction mode, a client keeps its server connection for a single transaction, and a subscription from `LISTEN`
+ends with it. The `listen_mode` setting controls how halephant keeps the subscription. In session mode, LISTEN/NOTIFY
+works naturally.
 
 ## Pin mode
 
