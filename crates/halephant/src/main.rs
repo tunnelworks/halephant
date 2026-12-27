@@ -350,7 +350,10 @@ async fn run(config: Config, config_path: &Path) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             Some((client_stream, client_addr)) = accept_rx.recv() => {
-                client_stream.set_nodelay(true)?;
+                if let Err(e) = client_stream.set_nodelay(true) {
+                    warn!(%client_addr, %e, "failed to set TCP_NODELAY, dropping client");
+                    continue;
+                }
                 // Snapshot the current config for the whole client
                 // session. A concurrent hot-reload doesn't retarget an
                 // already-connected client; their resolved database

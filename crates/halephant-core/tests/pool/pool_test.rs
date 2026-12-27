@@ -9,11 +9,12 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
 
+use halephant_core::auth::Authenticator;
 use halephant_core::config::Config;
 use halephant_core::config::cluster::pool::ListenMode;
 use halephant_core::pool::PoolManager;
 use halephant_core::pool::types::{CheckoutError, classify_checkout_error};
-use halephant_core::proto::backend::BackendMessage;
+use halephant_core::proto::backend::{BackendMessage, NoticeFields};
 use halephant_core::proto::codec::{BackendCodec, FrontendCodec};
 use halephant_core::proto::frontend::FrontendMessage;
 use halephant_core::proto::types::TransactionStatus;
@@ -1913,6 +1914,105 @@ async fn upstream_shutdown_error_is_a_connect_failure() {
         "an upstream connect failure must not be typed as CheckoutError"
     );
     assert_eq!(classify_checkout_error(&err), "connect_failed");
+
+    mock.stop().await;
+}
+
+/// The fields of a notice or an error that carries only its message.
+fn message_fields(message: &str) -> NoticeFields {
+    NoticeFields {
+        fields: vec![(b'M', message.into())],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_skips_a_startup_notice() {
+    let mock = MockPg::start(MockBehavior::BeforeReady(BackendMessage::NoticeResponse(
+        message_fields("role password will expire soon"),
+    )))
+    .await;
+    let (pools, _config) = setup_pool(&mock);
+
+    let client = test_client_guard();
+    let guard = pools.checkout(&client, "testdb", "testuser", false).await;
+    assert!(
+        guard.is_ok(),
+        "a notice must not fail the connect: {:?}",
+        guard.err()
+    );
+
+    drop(guard);
+    mock.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_fails_on_a_startup_error() {
+    let mock = MockPg::start(MockBehavior::BeforeReady(BackendMessage::ErrorResponse(
+        message_fields("database is not accepting connections"),
+    )))
+    .await;
+    let (pools, _config) = setup_pool(&mock);
+
+    let client = test_client_guard();
+    let err = pools
+        .checkout(&client, "testdb", "testuser", false)
+        .await
+        .err()
+        .expect("an error during startup should fail the connect");
+    assert!(
+        err.to_string().contains("not accepting connections"),
+        "expected the upstream error text to surface, got: {err}"
+    );
+
+    mock.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_query_skips_a_startup_notice() {
+    let mock = MockPg::start(MockBehavior::BeforeReady(BackendMessage::NoticeResponse(
+        message_fields("role password will expire soon"),
+    )))
+    .await;
+    let config = test_config(&mock.addr());
+    let (_client_tcp, proxy_tcp) = tcp_pair().await;
+    let mut proxy_client = Framed::new(proxy_tcp, FrontendCodec::post_startup());
+
+    let result = Authenticator::new()
+        .authenticate(
+            &mut proxy_client,
+            "testdb",
+            "testuser",
+            &config,
+            &mock.addr(),
+            None,
+        )
+        .await;
+
+    // The mock returns no verifier, so authentication fails either way, and
+    // only the `Parse` of the query shows that startup completed.
+    assert_eq!(
+        mock.received_parses().len(),
+        1,
+        "a notice must not stop the auth query: {result:?}"
+    );
+
+    mock.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_fails_at_the_end_of_the_stream() {
+    let mock = MockPg::start(MockBehavior::CloseOnQuery).await;
+    let mut cfg = test_config(&mock.addr());
+    cfg.cluster.get_mut("test").unwrap().topology.timeout = std::time::Duration::from_mins(1);
+    let topology = TopologyManager::new(
+        Arc::new(ArcSwap::from_pointee(cfg)),
+        Arc::new(halephant_core::auth::pgpass::Pgpass::parse("")),
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), topology.refresh())
+        .await
+        .expect("the probe should fail long before its timeout");
+    assert_eq!(topology.get("test").unwrap().unreachable, [mock.addr()]);
 
     mock.stop().await;
 }

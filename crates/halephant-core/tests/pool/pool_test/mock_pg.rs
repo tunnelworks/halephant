@@ -54,6 +54,8 @@ pub(crate) enum MockBehavior {
     /// PostgreSQL during shutdown (`57P03 the database system is
     /// shutting down`) or recovery.
     ErrorOnStartup { code: String, message: String },
+    /// Send the message right before the `ReadyForQuery` that ends startup.
+    BeforeReady(BackendMessage),
 }
 
 /// Build a SCRAM verifier from a plaintext password for testing.
@@ -267,6 +269,9 @@ async fn handle_connection(
         secret_key: 1,
     })
     .await?;
+    if let MockBehavior::BeforeReady(msg) = &behavior {
+        conn.feed(msg.clone()).await?;
+    }
     conn.send(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
         .await?;
 

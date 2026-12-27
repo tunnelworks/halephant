@@ -9,7 +9,7 @@ use tokio_util::codec::Framed;
 use tracing::debug;
 
 use crate::auth::scram;
-use crate::connections::server::connect_tcp;
+use crate::connections::server::{connect_tcp, next_startup_message};
 use crate::errors;
 use crate::proto;
 
@@ -182,6 +182,7 @@ async fn fetch_verifier(
 
     let result = run_auth_query(
         &mut conn,
+        upstream_addr,
         admin_user,
         admin_database,
         admin_password,
@@ -200,6 +201,7 @@ async fn fetch_verifier(
 /// Run the startup handshake and auth query on an established connection.
 async fn run_auth_query(
     conn: &mut Framed<TcpStream, proto::codec::BackendCodec>,
+    upstream_addr: &str,
     admin_user: &str,
     admin_database: &str,
     admin_password: Option<&str>,
@@ -220,10 +222,8 @@ async fn run_auth_query(
 
     // Consume startup responses until ReadyForQuery.
     loop {
-        match conn
-            .next()
+        match next_startup_message(conn, upstream_addr)
             .await
-            .transpose()
             .map_err(|e| errors::AuthError::VerifierFetch(format!("admin startup: {e}")))?
         {
             Some(

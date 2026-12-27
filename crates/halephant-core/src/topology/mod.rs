@@ -345,8 +345,9 @@ async fn run_role_query(framed: &mut Framed<TcpStream, BackendCodec>) -> anyhow:
                     e.message().unwrap_or("unknown")
                 );
             }
+            None => anyhow::bail!("upstream closed during pg_is_in_recovery()"),
             // RowDescription, CommandComplete, etc.
-            _ => {}
+            Some(_) => {}
         }
     }
 

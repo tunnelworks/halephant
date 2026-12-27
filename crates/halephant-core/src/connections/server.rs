@@ -20,6 +20,7 @@ use tokio_util::codec::Framed;
 
 use crate::auth;
 use crate::config::cluster::pool::user::UserParameters;
+use crate::errors::ProtocolError;
 use crate::o11y;
 use crate::proto::backend::BackendMessage;
 use crate::proto::codec::BackendCodec;
@@ -337,6 +338,23 @@ pub(crate) async fn connect_tcp(addr: &str, timeout: Duration) -> anyhow::Result
     Ok(stream)
 }
 
+/// Read the next startup message, logging each notice ahead of it.
+pub(crate) async fn next_startup_message(
+    framed: &mut Framed<TcpStream, BackendCodec>,
+    upstream_addr: &str,
+) -> Result<Option<BackendMessage>, ProtocolError> {
+    loop {
+        match framed.next().await.transpose()? {
+            Some(BackendMessage::NoticeResponse(notice)) => tracing::debug!(
+                upstream = %upstream_addr,
+                "notice during upstream startup: {}",
+                notice.message().unwrap_or("unknown")
+            ),
+            other => return Ok(other),
+        }
+    }
+}
+
 /// Open a new TCP connection to `upstream_addr` and complete the PostgreSQL
 /// startup handshake, including password authentication if the server requests
 /// it.
@@ -399,10 +417,8 @@ pub(crate) async fn connect_server(
         let mut backend_key = (0, 0);
 
         loop {
-            match framed
-                .next()
+            match next_startup_message(&mut framed, upstream_addr)
                 .await
-                .transpose()
                 .context("reading startup response")?
             {
                 Some(BackendMessage::AuthenticationOk) => {}

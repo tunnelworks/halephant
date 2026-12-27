@@ -113,7 +113,10 @@ impl StatementTracker {
 
 /// Record `db.query.summary` and (optionally) `db.query.text` on a span.
 fn record_query_attrs(span: &tracing::Span, query: &str, is_parameterized: bool, mode: QueryText) {
-    span.record("db.query.summary", truncate_str(query, 120));
+    let summary = summary(query);
+    if !summary.is_empty() {
+        span.record("db.query.summary", summary);
+    }
 
     match mode {
         QueryText::Off => {}
@@ -133,14 +136,24 @@ fn record_query_attrs(span: &tracing::Span, query: &str, is_parameterized: bool,
     }
 }
 
-/// Truncate a string at a UTF-8 boundary.
-fn truncate_str(s: &str, max_len: usize) -> &str {
-    if s.len() <= max_len {
-        return s;
+/// The leading keyword in upper case, empty when the text starts with anything else.
+fn summary(query: &str) -> String {
+    query
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_holds_only_the_leading_keyword() {
+        assert_eq!(summary("select 'secret'"), "SELECT");
+        assert_eq!(summary("\n alter role a password 'secret'"), "ALTER");
+        assert_eq!(summary("/* 'secret' */ select 1"), "");
     }
-    let mut end = max_len;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
