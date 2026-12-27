@@ -105,8 +105,8 @@ OpenTelemetry configuration. When `endpoint` is absent, telemetry export is disa
 ### `[cluster.<name>]`
 
 Each cluster defines a group of PostgreSQL nodes. The `<name>` in the section header is the cluster's identifier.
-Halephant automatically discovers which node is the primary and which are replicas by running
-`SELECT pg_is_in_recovery()` on each node.
+Halephant discovers which node is the primary and which are replicas. It asks each node with `pg_is_in_recovery()`, and
+it reads the timeline of a primary with `pg_walfile_name()`. The `admin_user` needs no extra privilege for either.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -127,12 +127,14 @@ connecting as the cluster's `admin_user`.
 
 ### `[cluster.<name>.topology]`
 
-Controls how often halephant probes this cluster's nodes to detect primary/replica role changes and failovers.
+Controls how often halephant probes the nodes of this cluster. Each cluster probes at its own interval, so a slow node
+delays no other cluster. See [Role changes and failover](/guide/read-replicas#role-changes-and-failover) for the effect
+of a probe.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | duration | `"5s"` | How often to probe nodes for role changes. |
-| `timeout` | duration | `"3s"` | Timeout for each role check probe. |
+| `interval` | duration | `"5s"` | Pause between two rounds of probes. A round probes every node of the cluster at the same time. |
+| `timeout` | duration | `"3s"` | Time after which a probe without an answer counts as failed. A silent node extends the round by this time. |
 
 ### `[cluster.<name>.pool.<database>]`
 

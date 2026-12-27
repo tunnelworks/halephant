@@ -60,3 +60,28 @@ instead of letting the statement reach the replica. Intercepted statements:
 
 Every other statement reaches the replica, where PostgreSQL itself refuses to write. Connections on the primary are not
 affected.
+
+## Role changes and failover
+
+Halephant probes each node for its role, at the [interval](/guide/configuration#cluster-name-topology) of its cluster.
+Four rules decide what a probe changes:
+
+- **An answer takes effect at once.** After a promotion, the next probe moves new transactions to the new primary.
+- **The third failed probe in a row takes the role of a node away.** Until then, the node keeps its role, and new
+  connections to it fail while it is down. With the default settings, a node that refuses connections loses its role
+  within 15 seconds, and a silent node within 24 seconds.
+- **Of two primaries, the one with the higher timeline serves.** A promotion raises the timeline, so the new primary
+  wins against an old one that still runs. On a tie, the current primary stays. The other node serves nobody, and
+  halephant logs a warning that names both.
+- **An old primary does not take over from a newer one.** Halephant keeps the timeline of a primary that goes silent.
+  The cluster has no primary until that node answers again, or until a node on the same or a higher timeline does.
+
+When the role of a node changes, halephant closes its idle connections. A transaction in progress keeps its connection,
+and so does a client in session mode.
+
+The admin API lists a node without a role as `unreachable`, and the `db.server.healthy` metric reports `0` for it. This
+also applies to a second primary that still answers.
+
+To go back to an old primary and accept the loss of the later writes, remove the newer node from `nodes` and
+[reload](/guide/configuration#hot-reload) the configuration. A restart of halephant forgets the timelines, so stop an
+old primary after each failover.

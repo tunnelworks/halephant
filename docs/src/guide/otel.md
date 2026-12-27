@@ -42,7 +42,7 @@ Halephant exports the following metrics via OTLP alongside traces:
 | `db.client.connection.errors` | counter | Classified connection errors. `error.type` is one of `checkout_timeout`, `shutting_down`, `unknown_database`, `no_primary`, `no_replica`, or `connect_failed`. | `error.type`, `db.namespace`, `user`, `server.address` |
 | `db.client.connection.wait_time` | histogram | Time spent in `pool.checkout` (idle reuse + any wait + connect). | `db.namespace`, `user`, `server.address` |
 | `db.client.connection.create_time` | histogram | Time to establish a new upstream connection (seconds). | `server.address`, `db.namespace` |
-| `db.server.healthy` | gauge | Whether an upstream node is reachable (1 = healthy, 0 = unreachable). | `server.address`, `cluster` |
+| `db.server.healthy` | gauge | Whether an upstream node serves clients (1), or serves nobody (0) because its probes fail or another primary is newer. | `server.address`, `cluster` |
 | `halephant.client.connections` | gauge | Clients grouped by lifecycle state: `negotiating`, `authenticating`, `idle`, `in_transaction`, `waiting`. See [Backpressure and queueing](/guide/backpressure) for the state machine. | `state` |
 | `halephant.client.queue_depth` | gauge | Current depth of each `(database, user, role)` wait queue. Only non-empty queues emit series. | `db.namespace`, `user`, `role` |
 | `halephant.client.wait_duration` | histogram | Time a client spent blocked on a wait queue before being served (seconds). Recorded only for checkouts that actually waited. | `db.namespace`, `user`, `role` |
