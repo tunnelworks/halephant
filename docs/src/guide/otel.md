@@ -23,6 +23,9 @@ Halephant emits the following span types:
 
 All spans that can fail record `otel.status_code` and `otel.status_description` on error.
 
+The `db.query.summary` attribute on `proxy.statement` holds only the leading keyword of the statement in upper case, for
+example `SELECT`. A statement that starts with a comment or a parenthesis has no summary.
+
 The `db.query.text` attribute on `proxy.statement` is controlled by the `query_text`
 [configuration option](./configuration.md#otel). In `sanitized` mode, simple-protocol queries have literals replaced
 with `?` while extended-protocol queries (already parameterized) are recorded as-is. In `raw` mode, the full SQL is

@@ -100,7 +100,7 @@ OpenTelemetry configuration. When `endpoint` is absent, telemetry export is disa
 |-------|------|---------|-------------|
 | `endpoint` | string | none | OTLP gRPC collector endpoint (for example, `"http://localhost:4317"`). When absent, telemetry export is disabled. |
 | `service_name` | string | `"halephant"` | Service name reported in traces. |
-| `query_text` | string | `"off"` | Controls SQL query text on trace spans: `"off"` (only `db.query.summary`), `"sanitized"` (literals replaced with `?`), or `"raw"` (full SQL verbatim). |
+| `query_text` | string | `"off"` | Controls SQL query text on trace spans: `"off"` (only the leading keyword, in `db.query.summary`), `"sanitized"` (literals replaced with `?`), or `"raw"` (full SQL verbatim). |
 
 ### `[cluster.<name>]`
 
