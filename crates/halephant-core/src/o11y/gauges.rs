@@ -40,9 +40,8 @@ pub struct PoolGauges {
 ///   database, user)` split by `state` (active/idle/resetting).
 /// - `db.client.connection.max` — configured `max_connections` per
 ///   database split by `role` (primary/replica).
-/// - `db.server.healthy` — whether each upstream node is reachable
-///   (`1` = healthy, `0` = unreachable), tagged with `server.address`
-///   and `cluster`.
+/// - `db.server.healthy` — whether each upstream node serves clients
+///   (`1`) or nobody (`0`), tagged with `server.address` and `cluster`.
 /// - `halephant.client.connections` — live client counts grouped by
 ///   `state`.
 /// - `halephant.client.queue_depth` — number of clients currently
@@ -108,7 +107,7 @@ pub fn register_pool_gauges(
     // Upstream node health.
     let healthy = meter
         .u64_observable_gauge("db.server.healthy")
-        .with_description("Whether an upstream node is reachable (1 = healthy, 0 = unreachable)")
+        .with_description("Whether an upstream node serves clients (1) or nobody (0)")
         .with_callback(move |observer| {
             // Snapshot per observation cycle so reload-added nodes
             // appear in the next 15-second export interval.

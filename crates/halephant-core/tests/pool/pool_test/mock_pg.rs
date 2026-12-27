@@ -366,14 +366,14 @@ async fn handle_connection(
                         let trimmed = stmt.trim().to_ascii_uppercase();
                         if trimmed.starts_with("SELECT") {
                             conn.feed(BackendMessage::RowDescription(vec![])).await?;
-                            // pg_is_in_recovery() — return "t" or "f" as a DataRow.
                             if trimmed.contains("PG_IS_IN_RECOVERY") {
-                                let val = if is_replica {
-                                    b"t".to_vec()
+                                let row = if is_replica {
+                                    vec![Some(b"t".to_vec()), None]
                                 } else {
-                                    b"f".to_vec()
+                                    let wal_file = b"000000010000000000000001".to_vec();
+                                    vec![Some(b"f".to_vec()), Some(wal_file)]
                                 };
-                                conn.feed(BackendMessage::DataRow(vec![Some(val)])).await?;
+                                conn.feed(BackendMessage::DataRow(row)).await?;
                             } else if let Some(literal) = stmt.split('\'').nth(1)
                                 && !(reset && matches!(behavior, MockBehavior::ResetWithoutValue))
                             {

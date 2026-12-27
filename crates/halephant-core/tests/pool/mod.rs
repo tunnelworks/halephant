@@ -36,8 +36,7 @@ fn make_pool_with_seeded_primary(toml: &str) -> Arc<PoolManager> {
             name,
             ClusterTopology {
                 primary: cluster.nodes.first().cloned(),
-                replicas: Vec::new(),
-                unreachable: Vec::new(),
+                ..ClusterTopology::default()
             },
         );
     }

@@ -151,8 +151,7 @@ fn seed_primary(topology: &TopologyManager, primary_addr: String) {
         "test",
         ClusterTopology {
             primary: Some(primary_addr),
-            replicas: Vec::new(),
-            unreachable: Vec::new(),
+            ..ClusterTopology::default()
         },
     );
 }
@@ -1375,7 +1374,7 @@ fn seed_primary_with_replicas(
         ClusterTopology {
             primary: Some(primary_addr),
             replicas: replica_addrs,
-            unreachable: Vec::new(),
+            ..ClusterTopology::default()
         },
     );
 }
