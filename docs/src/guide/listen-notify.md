@@ -29,6 +29,9 @@ No server connection is checked out for the client.
 Notifications from the shared listener are broadcast to all subscribed clients. `UNLISTEN` and `UNLISTEN *` are handled
 locally as well.
 
+Halephant intercepts a `LISTEN` that arrives as a simple query. A client that sends `LISTEN` through the extended query
+protocol, such as asyncpg, needs `pin` mode or a session-mode pool.
+
 The tradeoff is that notifications can be missed during a reconnection of the shared listener, and clients that fall
 behind the 4096-entry broadcast buffer silently skip missed messages.
 

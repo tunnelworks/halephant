@@ -7,10 +7,10 @@ instead of returning an immediate error. The client waits until capacity frees u
 
 1. **Pop an idle connection** from a candidate node's pool if available.
 2. **Open a new connection** if the node is below `max_connections`.
-3. **Enqueue** on the shared `(database, user, role)` wait queue if every candidate is full.
+3. **Enqueue** on the shared `(database, role)` wait queue if every candidate is full.
 
-Candidates are tried in least-connections order. Replica queues are shared across every replica node for the same
-`(database, user)` — a waiter that enqueued while replica A was full is served by replica B if B frees up first.
+Candidates are tried in least-connections order. A replica queue is shared across every replica node and every user
+of the same database — a waiter that enqueued while replica A was full is served by replica B if B frees up first.
 
 Each checkout has a single timeout budget (`checkout_timeout`). Spurious wakeups do not reset the clock. On shutdown,
 all waiters are woken immediately so drain time stays bounded.

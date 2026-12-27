@@ -13,26 +13,21 @@ property:
 | `transaction` (default) | No effect | `BEGIN READ ONLY` |
 | `always` | `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` | `BEGIN READ ONLY` |
 
-For full coverage, use `readOnlyMode=always`:
-
-```
-jdbc:postgresql://halephant:6432/myapp?readOnlyMode=always
-```
-
-Then in your application or connection pool, such as HikariCP or c3p0:
+Halephant detects `BEGIN READ ONLY` and routes the transaction to a replica. Keep the default `readOnlyMode` and turn
+autocommit off:
 
 ```java [DataSource.java]
+conn.setAutoCommit(false);
 conn.setReadOnly(true);
-// All subsequent transactions are read-only.
+// All subsequent transactions start with BEGIN READ ONLY.
 ```
 
-Halephant detects both `BEGIN READ ONLY` and `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` and routes
-accordingly.
+Avoid `readOnlyMode=always`. In autocommit it sends a session setting, which doesn't route a statement to a replica.
 
 ## Connection pool integration
 
 Most Java connection pools support a `readOnly` property per pool. You can set up two pools, one for reads and one for
-writes:
+writes. A dedicated read-only user routes every statement of the read pool to a replica, in autocommit as well:
 
 ```properties [hikari.properties]
 # Write pool
@@ -40,10 +35,9 @@ write.jdbcUrl=jdbc:postgresql://halephant:6432/myapp
 write.username=myapp
 
 # Read pool
-read.jdbcUrl=jdbc:postgresql://halephant:6432/myapp?readOnlyMode=always
-read.username=myapp
-read.readOnly=true
+read.jdbcUrl=jdbc:postgresql://halephant:6432/myapp
+read.username=myapp_ro
 ```
 
-Or use the separate user approach with `myapp_ro`. See the [read replica guide](/guide/read-replicas) for halephant
-configuration.
+With a single user, set `read.autoCommit=false` and `read.readOnly=true` on the read pool instead. See the
+[read replica guide](/guide/read-replicas) for halephant configuration.

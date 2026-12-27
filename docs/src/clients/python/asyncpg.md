@@ -7,6 +7,16 @@
 asyncpg uses prepared statements by default for all queries. This works transparently with halephant's prepared statement
 cache, so you don't need to change anything.
 
+## Session settings
+
+The `server_settings` of a connection don't reach the PostgreSQL session. Configure `search_path` and other settings
+under the pool user instead, as [Special cases](/guide/special-cases#guc) shows.
+
+## Notifications
+
+`add_listener` sends its `LISTEN` through the extended query protocol, which multiplex mode doesn't intercept. Use
+`listen_mode = "pin"` or a session-mode pool for connections that listen. See [LISTEN/NOTIFY](/guide/listen-notify).
+
 ## SSL
 
 Halephant doesn't support TLS yet. Disable SSL in the connection:

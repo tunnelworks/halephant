@@ -42,12 +42,6 @@ async with conn.transaction() as tx:
     await conn.execute("SELECT ...")
 ```
 
-For autocommit connections, set the session default:
-
-```python [connection.py]
-conn = await psycopg.AsyncConnection.connect(conninfo, autocommit=True)
-await conn.execute("SET default_transaction_read_only = on")
-```
-
-Or use a dedicated read-only user with `default_transaction_read_only = on` configured in halephant. See the
-[read replica guide](/guide/read-replicas) for details.
+On an autocommit connection, `conn.read_only` applies only inside a `conn.transaction()` block. A statement outside such
+a block carries no read-only signal. For connection-level read-only behavior, use a dedicated read-only user. See the
+[read replica guide](/guide/read-replicas).

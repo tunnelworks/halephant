@@ -4,19 +4,18 @@ Halephant routes transactions to primary or replica nodes based on read-only sig
 
 ## How routing works
 
-Halephant detects read-only intent through three mechanisms:
+Halephant detects read-only intent through two mechanisms:
 
-1. **Connection parameters.** The user is configured with `default_transaction_read_only = on`, so all traffic on that
-   connection goes to a replica. This is the simplest and most reliable approach.
+1. **Read-only user.** The user has only `replica` capacity, so all its traffic goes to a replica. This is the simplest
+   and most reliable approach.
 2. **Transaction begin.** The client sends `BEGIN READ ONLY` or `START TRANSACTION READ ONLY`, routing that single
    transaction to a replica.
-3. **Session characteristics.** The client sends `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` (equivalent to
-   `SET default_transaction_read_only = on`), switching all subsequent transactions to read-only.
 
-::: info Note on SET TRANSACTION READ ONLY
-`SET TRANSACTION READ ONLY` is sent *after* `BEGIN`, at which point halephant has already routed the transaction to a
-server. This cannot change the routing for the current transaction. Use `BEGIN READ ONLY` instead, or set the session
-default.
+::: info Note on SET
+A `SET` statement never routes. `SET TRANSACTION READ ONLY` runs after `BEGIN`, when the transaction already has its
+server. `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` and `SET default_transaction_read_only = on` change the
+session on that server, and the next transaction starts on a primary again. Use `BEGIN READ ONLY` or a read-only user
+instead.
 :::
 
 ## Separate users
@@ -36,11 +35,10 @@ max_connections = { replica = 20 }
 
 [cluster.main.pool.myapp.user.myapp_ro.parameters]
 application_name = "myapp-ro"
-options = { default_transaction_read_only = "on" }
 ```
 
 `myapp_ro` has only `replica` capacity, so all its traffic routes to replicas. The `alias` field means it authenticates
-and connects upstream as `myapp` — no extra PostgreSQL role needed.
+and connects upstream as `myapp`, so you need no extra PostgreSQL role.
 
 ## Read-only transactions
 

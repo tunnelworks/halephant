@@ -15,15 +15,8 @@ Halephant detects `BEGIN READ ONLY` and routes the transaction to a replica.
 
 ## Connection parameters
 
-You can pass startup parameters through the `options` config field:
+The `options` of a connection don't reach the PostgreSQL session. Configure session settings under the pool user
+instead, as [Special cases](/guide/special-cases#guc) shows.
 
-```rust [main.rs]
-let mut config = tokio_postgres::Config::new();
-config.host("halephant");
-config.port(6432);
-config.dbname("myapp");
-config.user("myapp_ro");
-config.options("-c default_transaction_read_only=on");
-```
-
-Or use a dedicated read-only user configured in halephant. See the [read replica guide](/guide/read-replicas).
+For connection-level read-only behavior, use a dedicated read-only user. See the
+[read replica guide](/guide/read-replicas).

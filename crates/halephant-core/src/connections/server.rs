@@ -76,9 +76,7 @@ pub struct ServerConn {
 /// reply disposition, and the error path reverts both — is enforced
 /// inside these methods rather than by convention across call sites. The
 /// methods are pure and return intents; the async proxy layer executes
-/// the wire actions. See
-/// `docs/superpowers/specs/2026-06-30-halephant-prepared-statement-state-design.md`
-/// for the alternatives considered.
+/// the wire actions.
 ///
 /// Lives next to [`ServerConn`] because it is state that follows a
 /// connection through its lifetime — created at `connect_server` time,

@@ -4,13 +4,13 @@
 
 ## Read-only transactions
 
-sqlx doesn't have a `read_only` option on its transaction builder. You can use a raw query to set the session default:
+Start the transaction with `begin_with`:
 
 ```rust [main.rs]
-sqlx::query("SET default_transaction_read_only = on")
-    .execute(&readonly_pool)
-    .await?;
+let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
 ```
+
+Halephant detects `BEGIN READ ONLY` and routes the transaction to a replica.
 
 Or use a dedicated read-only user configured in halephant:
 
