@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.10.0
+
+- A node keeps its role until its third failed probe in a row, and a single successful probe restores it. While a
+  replica answered, one failed probe of the primary used to stop every write until the next probe.
+- A cluster whose nodes all stay down loses its primary at the third failed probe. `/ready` then answers 503, and a
+  login that needs the primary fails at once. Halephant used to keep the last known roles.
+- Of two primaries, the one with the higher timeline serves, and on a tie the current primary stays. The other one
+  serves nobody, and a warning names both. The last answer used to win, so the primary changed from probe to probe.
+- An old primary does not take over from a newer one. When the newer one goes silent, the cluster has no primary until
+  that node answers again, or until a node on the same or a higher timeline answers as a primary. To go back to the old
+  primary, remove the newer node from `nodes` and reload. A restart of halephant forgets the timelines.
+- `db.server.healthy` reports 0 for every node that serves nobody, so also for a second primary that still answers.
+- A probe counts as failed unless the node answers whether it is in recovery. Any other answer used to make the node the
+  primary.
+- Each cluster probes at its own `topology.interval`, and a slow node delays no other cluster. All clusters used to
+  share the shortest interval and to wait for each other.
+- Halephant logs every change of a role, and a probe that times out appears as an error like every other failed probe.
+
 ## 0.9.0
 
 - In transaction mode, a session `SET` ends with its transaction, and so do `SET ROLE`, `set_config`, and `PREPARE`. Use
