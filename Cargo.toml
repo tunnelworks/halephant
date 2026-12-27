@@ -30,6 +30,7 @@ sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 pbkdf2 = "0.12"
+getrandom = { version = "0.4", features = ["std"] }
 tinyscram = "0.2"
 
 # Error Handling

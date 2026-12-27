@@ -107,7 +107,7 @@ impl PoolManager {
                 }
 
                 match got {
-                    CandidateResult::GotIdle { key, conn } => {
+                    CandidateResult::GotIdle { key, id, conn } => {
                         record_checkout_success(
                             &key,
                             checkout_start,
@@ -120,8 +120,8 @@ impl PoolManager {
                         return Ok(ConnGuard {
                             pools: Arc::clone(self),
                             key,
-                            id: conn.id,
-                            conn: Some(conn.conn),
+                            id,
+                            conn: Some(*conn),
                         });
                     }
                     CandidateResult::Claimed { key, id } => {
@@ -144,7 +144,7 @@ impl PoolManager {
                                 });
                             }
                             Err(e) => {
-                                self.discard_internal(&key, id);
+                                self.release(&key, id);
                                 let total = candidates.len() + fallback.len();
                                 if total == 1 {
                                     return Err(e);
@@ -271,23 +271,17 @@ impl PoolManager {
             ranked.sort_by_key(|k| inner.pools.get(*k).map_or(0, |p| p.active.len()));
         }
 
+        let id = ConnId::next();
         for key in ranked {
             let limits = self.resolve_limits(cfg, key);
 
-            // Try to reuse an idle connection. Scoped so the mutable
-            // pool borrow drops before the node_total scan.
-            let idle = {
-                let pool = inner.pools.entry(key.clone()).or_default();
-                let idle = pool.pop_idle(idle_timeout, max_lifetime);
-                if let Some(ref c) = idle {
-                    pool.active.insert(c.id);
-                }
-                idle
-            };
-            if let Some(idle) = idle {
+            let pool = inner.pools.entry(key.clone()).or_default();
+            if let Some(idle) = pool.pop_idle(idle_timeout, max_lifetime) {
+                pool.active.insert(id);
                 return CandidateResult::GotIdle {
                     key: key.clone(),
-                    conn: Box::new(idle),
+                    id,
+                    conn: Box::new(idle.conn),
                 };
             }
 
@@ -302,7 +296,6 @@ impl PoolManager {
                 continue;
             }
 
-            let id = ConnId::next();
             inner
                 .pools
                 .entry(key.clone())
@@ -333,12 +326,11 @@ impl PoolManager {
         victim.is_some()
     }
 
-    pub(in crate::pool) fn discard_internal(&self, key: &PoolKey, id: ConnId) {
-        {
-            let mut inner = self.inner.lock();
-            if let Some(pool) = inner.pools.get_mut(key) {
-                pool.active.remove(&id);
-            }
+    /// Frees the capacity of a connection that left its client, and wakes a waiter.
+    pub(in crate::pool) fn release(&self, key: &PoolKey, id: ConnId) {
+        if let Some(pool) = self.inner.lock().pools.get_mut(key) {
+            pool.active.remove(&id);
+            pool.resetting.remove(&id);
         }
         self.wake_one_for_node(key);
     }

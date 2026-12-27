@@ -12,8 +12,8 @@ use crate::proto::codec::FrontendCodec;
 use crate::proto::types::TransactionStatus;
 
 /// Send post-authentication startup messages to the client: every
-/// `ParameterStatus` the upstream reported during its own startup,
-/// followed by `BackendKeyData` and `ReadyForQuery(Idle)`.
+/// `ParameterStatus` value that the upstream reported last, followed by
+/// `BackendKeyData` and `ReadyForQuery(Idle)`.
 ///
 /// This is the last step of the `proxy.setup` span — after this
 /// returns, the client is fully connected and may send queries.
@@ -21,7 +21,7 @@ pub async fn send_post_auth_startup(
     client: &mut Framed<TcpStream, FrontendCodec>,
     server: &ServerConn,
 ) -> anyhow::Result<()> {
-    for (name, value) in &server.params {
+    for (name, value) in server.params.iter() {
         client
             .feed(BackendMessage::ParameterStatus {
                 name: name.clone(),

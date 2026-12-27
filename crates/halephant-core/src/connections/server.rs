@@ -10,7 +10,8 @@
 //! "what `connect_server` returns" and travel together through
 //! every subsystem that holds an upstream connection.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -25,8 +26,10 @@ use crate::o11y;
 use crate::proto::backend::BackendMessage;
 use crate::proto::codec::BackendCodec;
 use crate::proto::frontend::{FrontendMessage, ProtocolVersion, Startup};
+use crate::proto::types::TransactionStatus;
 
 use super::options::escape;
+use super::sock;
 
 // ---------------------------------------------------------------------------
 // ServerConn — a fully initialized upstream connection
@@ -35,8 +38,10 @@ use super::options::escape;
 /// A server connection that has completed the PostgreSQL startup sequence and
 /// is ready for query forwarding.
 pub struct ServerConn {
-    pub framed: Framed<TcpStream, BackendCodec>,
-    pub params: Vec<(String, String)>,
+    framed: Framed<TcpStream, BackendCodec>,
+    /// The last value that the server reported for each setting. A loan shares the map that it
+    /// started with, so only a change copies it.
+    pub params: Arc<BTreeMap<String, String>>,
     pub backend_key: (i32, i32),
     pub created_at: Instant,
     /// Per-connection prepared-statement state: which canonical statements
@@ -44,13 +49,48 @@ pub struct ServerConn {
     /// backend's `ParseComplete`/`CloseComplete` replies that answer
     /// messages halephant injected on the client's behalf.
     pub statements: PreparedStatements,
-    /// GUC variables SET by the client during this session. Only these are
-    /// RESET during connection reset, preserving startup parameters.
-    pub dirty_vars: HashSet<String>,
-    /// Last `ReadyForQuery` status seen on this connection. Updated by
-    /// the proxy forwarding loop so `reset_connection` knows whether a
-    /// `ROLLBACK` is needed. Starts as `Idle` (freshly connected).
-    pub last_tx_status: crate::proto::types::TransactionStatus,
+    /// Whether a `PREPARE` statement ran since the last reset.
+    pub(super) ran_prepare: bool,
+    at_rest: bool,
+}
+
+impl ServerConn {
+    /// Sends a message to the server.
+    pub async fn send(&mut self, message: FrontendMessage) -> Result<(), ProtocolError> {
+        // Ahead of the write, because a dropped future leaves half a message behind.
+        self.at_rest = false;
+        self.framed.send(message).await
+    }
+
+    /// Receives the next message of the server, or `None` at the end of the stream.
+    pub async fn next(&mut self) -> Result<Option<BackendMessage>, ProtocolError> {
+        let message = self.framed.next().await.transpose()?;
+        match &message {
+            Some(BackendMessage::ReadyForQuery(status)) => {
+                self.at_rest = *status == TransactionStatus::Idle;
+            }
+            Some(BackendMessage::CommandComplete(tag)) if tag == "PREPARE" => {
+                self.ran_prepare = true;
+            }
+            Some(BackendMessage::ParameterStatus { name, value }) => {
+                Arc::make_mut(&mut self.params).insert(name.clone(), value.clone());
+            }
+            _ => {}
+        }
+        Ok(message)
+    }
+
+    /// Whether nothing went out since the last idle `ReadyForQuery`. Only then can another client
+    /// take the connection.
+    pub fn at_rest(&self) -> bool {
+        self.at_rest
+    }
+
+    /// Whether no unread byte waits. On an idle connection, a byte is the farewell of the server or
+    /// a reply that would reach the wrong client.
+    pub fn is_silent(&self) -> bool {
+        sock::is_silent(&self.framed)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -81,7 +121,7 @@ pub struct ServerConn {
 ///
 /// Lives next to [`ServerConn`] because it is state that follows a
 /// connection through its lifetime — created at `connect_server` time,
-/// travelling through checkout and checkin.
+/// travelling from client to client.
 ///
 /// Construct only via [`PreparedStatements::new`] so the LRU cap is
 /// always explicit; there is no `Default` (which would silently mean an
@@ -220,15 +260,13 @@ impl PreparedStatements {
         }
     }
 
-    /// `DISCARD ALL` deallocated every prepared statement on the backend.
+    /// `DISCARD ALL` or `DEALLOCATE ALL` ended every prepared statement on the backend.
     pub fn discard_all(&mut self) {
         self.cache.clear();
     }
 
-    /// Drop pending reply bookkeeping at a transaction or session
-    /// boundary. A client that disconnected mid-batch can leave a
-    /// disposition whose reply the backend skipped and will never send;
-    /// the cache itself persists across the boundary.
+    /// Drop pending reply bookkeeping between two clients. The cache
+    /// itself persists across the boundary.
     pub fn reset_pending(&mut self) {
         self.parse_replies.clear();
         self.close_replies.clear();
@@ -413,7 +451,7 @@ pub(crate) async fn connect_server(
         // — these are the `ParameterStatus` values the server reports
         // back, not the GUC settings the client sent in the startup
         // message.
-        let mut server_params = Vec::new();
+        let mut server_params = BTreeMap::new();
         let mut backend_key = (0, 0);
 
         loop {
@@ -450,7 +488,7 @@ pub(crate) async fn connect_server(
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
                 Some(BackendMessage::ParameterStatus { name, value }) => {
-                    server_params.push((name, value));
+                    server_params.insert(name, value);
                 }
                 Some(BackendMessage::BackendKeyData {
                     process_id,
@@ -474,12 +512,12 @@ pub(crate) async fn connect_server(
 
         Ok(ServerConn {
             framed,
-            params: server_params,
+            params: Arc::new(server_params),
             backend_key,
             created_at: Instant::now(),
             statements: PreparedStatements::new(max_prepared),
-            dirty_vars: HashSet::new(),
-            last_tx_status: crate::proto::types::TransactionStatus::Idle,
+            ran_prepare: false,
+            at_rest: true,
         })
     }
     .await

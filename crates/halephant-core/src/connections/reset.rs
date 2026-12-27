@@ -1,98 +1,70 @@
-//! Connection reset — runs before returning a pooled connection to
-//! the idle queue, cleaning up session state left behind by the
-//! previous client.
-//!
-//! Only RESETs GUC variables the previous client explicitly SET
-//! (tracked in [`super::server::ServerConn::dirty_vars`]); startup
-//! parameters like `application_name` and `search_path` are
-//! preserved across pool reuse. The `BASE_RESET` block runs on
-//! every reset regardless of dirty-var state — it covers
-//! non-GUC session state (cursors, LISTEN subscriptions, advisory
-//! locks, sequence caches, temp tables) that the previous client
-//! may have left behind.
+//! The reset of a server connection between two clients.
 
-use std::fmt::Write;
+use std::time::Duration;
 
-use anyhow::Context;
-use futures_util::{SinkExt, StreamExt};
+use anyhow::{Context, bail};
+use tokio::time::timeout;
 
+use super::server::ServerConn;
 use crate::proto::backend::BackendMessage;
 use crate::proto::frontend::FrontendMessage;
 use crate::proto::types::TransactionStatus;
 
-use super::server::ServerConn;
+const DEADLINE: Duration = Duration::from_secs(5);
 
-const BASE_RESET: &str = "\
-    CLOSE ALL;\
-    UNLISTEN *;\
-    SELECT pg_advisory_unlock_all();\
-    DISCARD SEQUENCES;\
-    DISCARD TEMP;\
-";
-
-/// Reset a pooled server connection, preparing it for a new client
-/// session. Only RESETs GUC variables that were explicitly SET by
-/// the previous client, preserving startup parameters
-/// (application_name, search_path, etc.).
-#[tracing::instrument(name = "pool.reset", skip_all, err(Display), fields(
+/// Restores the state that the session had after its login. Only the prepared statements stay,
+/// because every client reaches them by their canonical names.
+#[tracing::instrument(name = "pool.reset", skip_all, fields(
     otel.status_code,
     otel.status_description,
 ))]
-pub(crate) async fn reset_connection(conn: &mut ServerConn) -> anyhow::Result<()> {
-    async {
-        let mut query = String::new();
+pub(crate) async fn reset(conn: &mut ServerConn) -> anyhow::Result<()> {
+    timeout(DEADLINE, restore(conn))
+        .await
+        .context("the reset exceeds its deadline")
+        .flatten()
+        .inspect(|()| {
+            tracing::Span::current().record("otel.status_code", "OK");
+        })
+        .inspect_err(|e| {
+            let span = tracing::Span::current();
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", e.to_string().as_str());
+        })
+}
 
-        // Only ROLLBACK if the connection is in a transaction
-        if conn.last_tx_status != TransactionStatus::Idle {
-            query.push_str("ROLLBACK;");
-        }
+async fn restore(conn: &mut ServerConn) -> anyhow::Result<()> {
+    // The previous client cannot know the value, so none of its replies passes for this one.
+    let mut random = [0; 16];
+    getrandom::fill(&mut random)?;
+    let value = format!("{:032x}", u128::from_ne_bytes(random));
 
-        for var in conn.dirty_vars.drain() {
-            let _ = write!(query, "RESET {var};");
-        }
+    let mut text = format!(
+        "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *; \
+         SELECT '{value}', pg_catalog.pg_advisory_unlock_all(); DISCARD SEQUENCES; DISCARD TEMP;"
+    );
+    conn.statements.reset_pending();
+    if std::mem::take(&mut conn.ran_prepare) {
+        text.push_str(" DEALLOCATE ALL");
+        conn.statements.discard_all();
+    }
+    conn.send(FrontendMessage::Query(text)).await?;
 
-        query.push_str(BASE_RESET);
-
-        conn.framed.send(FrontendMessage::Query(query)).await?;
-
-        loop {
-            match conn
-                .framed
-                .next()
-                .await
-                .transpose()
-                .context("reading reset response")?
-            {
-                // Defence-in-depth against orphaned transactions:
-                // if the reset returns to anything other than `Idle`,
-                // the connection is tainted and must not go back to
-                // the idle pool. Surfaces the failure as an error so
-                // `reset_and_return` discards it instead of silently
-                // leaking transaction state to the next checkout.
-                Some(BackendMessage::ReadyForQuery(TransactionStatus::Idle)) => {
-                    conn.last_tx_status = TransactionStatus::Idle;
-                    return Ok(());
-                }
-                Some(BackendMessage::ReadyForQuery(status)) => {
-                    anyhow::bail!("reset left connection in non-idle state: {status:?}");
-                }
-                Some(BackendMessage::ErrorResponse(err)) => {
-                    anyhow::bail!("reset failed: {}", err.message().unwrap_or("unknown"));
-                }
-                None => anyhow::bail!("upstream closed during reset"),
-                // CommandComplete, RowDescription (pg_advisory_unlock_all()
-                // returns a result set), DataRow, notices, etc.
-                Some(_) => {}
+    let mut proven = false;
+    loop {
+        match conn
+            .next()
+            .await?
+            .context("the server closed the connection")?
+        {
+            BackendMessage::DataRow(row) => {
+                proven |= row.first().and_then(Option::as_deref) == Some(value.as_bytes());
             }
+            BackendMessage::ReadyForQuery(TransactionStatus::Idle) if proven => return Ok(()),
+            BackendMessage::ReadyForQuery(TransactionStatus::Idle) => {}
+            BackendMessage::ReadyForQuery(status) => bail!("the session stays in {status:?}"),
+            BackendMessage::ErrorResponse(e) => bail!("{}", e.message().unwrap_or("unknown")),
+            _ => {}
         }
     }
-    .await
-    .inspect(|()| {
-        tracing::Span::current().record("otel.status_code", "OK");
-    })
-    .inspect_err(|e| {
-        let span = tracing::Span::current();
-        span.record("otel.status_code", "ERROR");
-        span.record("otel.status_description", e.to_string().as_str());
-    })
 }

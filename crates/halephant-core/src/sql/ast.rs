@@ -25,36 +25,20 @@ pub enum Statement {
     /// `UNLISTEN *` or `UNLISTEN channel`.
     Unlisten { target: UnlistenTarget },
 
-    /// `SET [SESSION | LOCAL] parameter (= | TO) value` — a regular
-    /// GUC assignment.
-    ///
-    /// `SET TRANSACTION ...` and `SET SESSION CHARACTERISTICS AS
-    /// TRANSACTION ...` are parsed as [`Statement::SetTransaction`]
-    /// instead; those configure transaction characteristics, not a
-    /// parameter value.
-    Set {
-        scope: SetScope,
-        parameter: String,
-        value: SetValue,
-    },
-
     /// `SET TRANSACTION <modes>` (for the current transaction) or
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION <modes>` (session
     /// defaults for future transactions). Both share the same
     /// transaction-mode grammar, so they flatten to a single variant.
     SetTransaction { options: TransactionOptions },
 
-    /// `RESET ALL` or `RESET parameter`.
-    Reset { target: ResetTarget },
-
     /// `DISCARD ALL | PLANS | SEQUENCES | TEMPORARY | TEMP`.
     ///
     /// The subtarget matters: only `DISCARD ALL` drops prepared
-    /// statements (via its embedded `DEALLOCATE ALL`) and resets
-    /// session GUCs. `PLANS` only invalidates cached query plans —
-    /// the prepared statements themselves persist. `SEQUENCES` and
-    /// `TEMPORARY` do not touch the pool state halephant tracks.
-    /// See [`DiscardTarget`] for the full list.
+    /// statements (via its embedded `DEALLOCATE ALL`). `PLANS` only
+    /// invalidates cached query plans — the prepared statements
+    /// themselves persist. `SEQUENCES` and `TEMPORARY` do not touch the
+    /// pool state halephant tracks. See [`DiscardTarget`] for the full
+    /// list.
     Discard { target: DiscardTarget },
 
     /// `DEALLOCATE [PREPARE] (name | ALL)`.
@@ -117,43 +101,20 @@ impl Statement {
     }
 
     /// Returns `true` when the statement attempts to switch a read-only
-    /// transaction back to read-write. Covers every variant that can
-    /// flip the effective read/write mode:
+    /// transaction back to read-write:
     ///
     /// - `BEGIN READ WRITE` / `START TRANSACTION READ WRITE`
     /// - `SET TRANSACTION READ WRITE`
     /// - `SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE`
-    /// - `SET default_transaction_read_only = <false-ish>` or
-    ///   `TO DEFAULT` (the compiled default for that GUC is `off`,
-    ///   so resetting it to default means read-write)
-    /// - `RESET default_transaction_read_only` (identical effect to
-    ///   `SET ... TO DEFAULT` — both revert to the compiled default)
-    /// - `RESET ALL` (sweeps every session setting, including
-    ///   `default_transaction_read_only`)
     ///
     /// Halephant uses this to reject writes on replica-routed
-    /// transactions without having to re-parse the statement. Missing
-    /// any of the above would let a client silently restore
-    /// read-write on a replica-routed connection.
+    /// transactions without having to re-parse the statement.
     pub fn is_read_write_override(&self) -> bool {
-        match self {
-            Self::Begin { options } | Self::SetTransaction { options } => {
-                options.read_only == Some(false)
-            }
-            Self::Set {
-                parameter, value, ..
-            } if parameter == "default_transaction_read_only" => match value {
-                SetValue::Default => true,
-                SetValue::Literal(s) => crate::sql::as_boolean(s) == Some(false),
-            },
-            Self::Reset {
-                target: ResetTarget::Parameter(name),
-            } if name == "default_transaction_read_only" => true,
-            Self::Reset {
-                target: ResetTarget::All,
-            } => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            Self::Begin { options } | Self::SetTransaction { options }
+                if options.read_only == Some(false)
+        )
     }
 }
 
@@ -169,58 +130,18 @@ pub enum UnlistenTarget {
     Channel(String),
 }
 
-/// Visibility scope of a `SET` assignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetScope {
-    /// `SET [SESSION] parameter = value` — applies to the current
-    /// session until explicitly reset.
-    Session,
-    /// `SET LOCAL parameter = value` — applies only within the current
-    /// transaction and is discarded on COMMIT/ROLLBACK.
-    Local,
-}
-
-/// Value on the right-hand side of a `SET parameter (= | TO) ...`.
-///
-/// Literals are canonicalised by the lexer: unquoted keywords and
-/// single-quoted strings are lowercased (so `'Off'` and `off` both
-/// arrive as `"off"`), and numeric literals preserve their original
-/// digits. Double-quoted identifiers are never accepted as values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SetValue {
-    /// A concrete literal value. Pass this to [`crate::sql::as_boolean`]
-    /// to interpret it as a PostgreSQL boolean.
-    Literal(String),
-    /// `SET parameter (= | TO) DEFAULT` — reset to the compiled-in
-    /// default. This is syntactically distinct from a literal because
-    /// the caller often needs to resolve "default" against the GUC's
-    /// compiled default.
-    Default,
-}
-
-/// Target of a `RESET`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResetTarget {
-    /// `RESET ALL` — reset every session-level setting.
-    All,
-    /// `RESET parameter` — reset a single parameter.
-    Parameter(String),
-}
-
 /// Target of a `DISCARD`. PostgreSQL's `DISCARD ALL` is defined as a
 /// macro expansion of the other `DISCARD` variants plus `DEALLOCATE
 /// ALL`, `RESET ALL`, `CLOSE ALL`, `UNLISTEN *`, and
 /// `pg_advisory_unlock_all()`. The distinction matters because
 /// halephant's per-connection pool state tracking needs to react to
-/// `ALL` (clear prepared statements and dirty GUCs) but not to the
-/// narrower forms.
+/// `ALL` (clear prepared statements) but not to the narrower forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscardTarget {
     /// `DISCARD ALL` — full session reset. Drops prepared statements
     /// (DEALLOCATE ALL), resets every GUC (RESET ALL), closes cursors,
-    /// and drops temp tables. Halephant must clear both its
-    /// `PreparedStatements` cache and its `dirty_vars` set on the
-    /// affected connection.
+    /// and drops temp tables. Halephant must clear its
+    /// `PreparedStatements` cache of the affected connection.
     All,
     /// `DISCARD PLANS` — releases cached query plans only. The
     /// prepared statements themselves remain registered on the

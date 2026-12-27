@@ -35,7 +35,7 @@ pub struct PoolManager {
     /// Hot-reloadable configuration handle. Operations that span
     /// multiple reads snapshot via `self.config.load_full()` at the
     /// start for intra-operation consistency; transient reads (e.g.,
-    /// from background tasks like `reset_and_return`) can load fresh
+    /// from background tasks like the scavenger) can load fresh
     /// on each access to pick up the latest config.
     pub(in crate::pool) config: Arc<ArcSwap<Config>>,
     pub(in crate::pool) topology: Arc<topology::TopologyManager>,

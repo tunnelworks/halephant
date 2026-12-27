@@ -11,10 +11,7 @@
 //! are no errors to surface. Imperative cursor-based parsing is
 //! clearer and produces less machinery for a reader to digest.
 
-use super::ast::{
-    DeallocateTarget, DiscardTarget, ResetTarget, SetScope, SetValue, Statement,
-    TransactionOptions, UnlistenTarget,
-};
+use super::ast::{DeallocateTarget, DiscardTarget, Statement, TransactionOptions, UnlistenTarget};
 use super::lexer::{Token, lex};
 
 // ---------------------------------------------------------------------------
@@ -36,10 +33,8 @@ pub fn parse(sql: &str) -> Statement {
 // Cursor
 // ---------------------------------------------------------------------------
 
-/// Linear iterator over the token slice with enough lookahead for the
-/// shapes we care about (one-token for most branches, two-token for
-/// `SET SESSION CHARACTERISTICS`). Everything is `O(1)`: no cloning,
-/// no backtracking buffer.
+/// Linear iterator over the token slice with one token of lookahead.
+/// Everything is `O(1)`: no cloning, no backtracking buffer.
 struct Cursor<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -52,12 +47,6 @@ impl<'a> Cursor<'a> {
 
     fn peek(&self) -> Option<&'a Token> {
         self.tokens.get(self.pos)
-    }
-
-    /// Look at the token `offset` positions ahead without advancing.
-    /// `peek_at(0)` is equivalent to `peek()`.
-    fn peek_at(&self, offset: usize) -> Option<&'a Token> {
-        self.tokens.get(self.pos + offset)
     }
 
     fn advance(&mut self) -> Option<&'a Token> {
@@ -103,7 +92,6 @@ fn parse_statement(cur: &mut Cursor<'_>) -> Statement {
         "listen" => parse_listen(cur),
         "unlisten" => parse_unlisten(cur),
         "set" => parse_set(cur),
-        "reset" => parse_reset(cur),
         "discard" => parse_discard(cur),
         "deallocate" => parse_deallocate(cur),
         "begin" | "start" => parse_begin(cur),
@@ -160,123 +148,21 @@ fn parse_unlisten(cur: &mut Cursor<'_>) -> Statement {
 }
 
 // ---------------------------------------------------------------------------
-// SET / RESET / DISCARD
+// SET TRANSACTION / DISCARD / DEALLOCATE
 // ---------------------------------------------------------------------------
 
+/// Only the two forms that set transaction characteristics matter here.
+/// Every assignment stays `Other`.
 fn parse_set(cur: &mut Cursor<'_>) -> Statement {
     cur.advance(); // SET
-
-    // `SET TRANSACTION <modes>` — transaction characteristics for
-    // the current transaction. Must come before the LOCAL/SESSION
-    // check because it takes no scope prefix.
-    if cur.eat_word("transaction") {
-        return Statement::SetTransaction {
-            options: parse_transaction_options(cur),
-        };
-    }
-
-    // Scope prefix: LOCAL or SESSION. SESSION has the extra special
-    // case `SET SESSION CHARACTERISTICS AS TRANSACTION <modes>`, which
-    // sets session-level transaction defaults and is also a
-    // SetTransaction variant — because the grammar after `AS
-    // TRANSACTION` is the same.
-    let scope = if cur.eat_word("local") {
-        SetScope::Local
-    } else if cur.eat_word("session") {
-        if cur.eat_word("characteristics") {
-            if cur.eat_word("as") && cur.eat_word("transaction") {
-                return Statement::SetTransaction {
-                    options: parse_transaction_options(cur),
-                };
-            }
-            // `SET SESSION CHARACTERISTICS ...` without `AS
-            // TRANSACTION` is malformed.
-            return Statement::Other;
-        }
-        SetScope::Session
-    } else {
-        SetScope::Session
-    };
-
-    // `SET [scope] parameter (= | TO) value`
-    let Some(parameter) = cur.eat_identifier() else {
+    if cur.eat_word("session") && !(cur.eat_word("characteristics") && cur.eat_word("as")) {
         return Statement::Other;
-    };
-
-    // Consume the `=` (arrives as `Token::Other` from the lexer) or
-    // the `TO` keyword.
-    match cur.peek() {
-        Some(Token::Word(w)) if w == "to" => {
-            cur.advance();
-        }
-        Some(Token::Other) => {
-            cur.advance();
-        }
-        _ => return Statement::Other,
     }
-
-    let value = match cur.peek() {
-        Some(Token::Word(w)) if w == "default" => {
-            cur.advance();
-            SetValue::Default
-        }
-        Some(Token::Word(v) | Token::Literal(v) | Token::Number(v)) => {
-            let v = v.clone();
-            cur.advance();
-            SetValue::Literal(v)
-        }
-        // Signed numeric values like `SET work_mem = -1` or
-        // `SET seed = +0.5`: the sign character lexes as
-        // `Token::Other` because the lexer collapses unknown
-        // punctuation uniformly. If the token immediately after the
-        // sign is a Number, consume both and record the parameter
-        // as dirty. The actual numeric value is irrelevant for
-        // `dirty_vars` tracking (which only keys on the parameter
-        // name), so we store the bare number without the sign.
-        //
-        // Known limitation: `SET default_transaction_read_only = -0`
-        // is pathological — PostgreSQL would treat it as
-        // `0`/read-write, but halephant's `is_read_write_override`
-        // check runs `as_boolean("0")` against the stored literal
-        // (sign stripped), so it would correctly flag this. For any
-        // other signed value, `as_boolean` on the bare digits
-        // returns `None`, so no false read-write override fires.
-        Some(Token::Other) if matches!(cur.peek_at(1), Some(Token::Number(_))) => {
-            cur.advance(); // sign
-            let Some(Token::Number(v)) = cur.peek() else {
-                unreachable!("peek_at(1) matched Token::Number above");
-            };
-            let v = v.clone();
-            cur.advance();
-            SetValue::Literal(v)
-        }
-        _ => return Statement::Other,
-    };
-
-    Statement::Set {
-        scope,
-        parameter,
-        value,
+    if !cur.eat_word("transaction") {
+        return Statement::Other;
     }
-}
-
-fn parse_reset(cur: &mut Cursor<'_>) -> Statement {
-    cur.advance(); // RESET
-    match cur.peek() {
-        Some(Token::Word(w)) if w == "all" => {
-            cur.advance();
-            Statement::Reset {
-                target: ResetTarget::All,
-            }
-        }
-        Some(Token::Word(_) | Token::QuotedIdent(_)) => {
-            // Unwrap is safe: we just matched Word/QuotedIdent above.
-            let name = cur.eat_identifier().expect("identifier after RESET");
-            Statement::Reset {
-                target: ResetTarget::Parameter(name),
-            }
-        }
-        _ => Statement::Other,
+    Statement::SetTransaction {
+        options: parse_transaction_options(cur),
     }
 }
 
@@ -501,136 +387,6 @@ mod tests {
         );
     }
 
-    // ---- SET -------------------------------------------------------------
-
-    #[test]
-    fn set_session_default() {
-        assert_eq!(
-            parse("SET work_mem = '256MB'"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "work_mem".into(),
-                value: SetValue::Literal("256mb".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_to_syntax() {
-        assert_eq!(
-            parse("SET search_path TO public"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "search_path".into(),
-                value: SetValue::Literal("public".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_local_scope() {
-        assert_eq!(
-            parse("SET LOCAL work_mem = '1MB'"),
-            Statement::Set {
-                scope: SetScope::Local,
-                parameter: "work_mem".into(),
-                value: SetValue::Literal("1mb".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_session_scope_explicit() {
-        assert_eq!(
-            parse("SET SESSION work_mem = '1GB'"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "work_mem".into(),
-                value: SetValue::Literal("1gb".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_default_value() {
-        assert_eq!(
-            parse("SET default_transaction_read_only TO DEFAULT"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "default_transaction_read_only".into(),
-                value: SetValue::Default,
-            }
-        );
-    }
-
-    #[test]
-    fn set_quoted_parameter_preserves_case() {
-        assert_eq!(
-            parse(r#"SET "MyVar" = 'value'"#),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "MyVar".into(),
-                value: SetValue::Literal("value".into()),
-            }
-        );
-    }
-
-    /// Regression guard: a SET whose value has a leading sign
-    /// character must still parse as `Statement::Set` with the
-    /// parameter name populated — not collapse to `Other`. Otherwise
-    /// `track_set_reset` never inserts the parameter into
-    /// `dirty_vars` and `reset_connection` fails to RESET it on
-    /// checkin, leaking the modified value to the next pool client.
-    #[test]
-    fn set_negative_number() {
-        assert_eq!(
-            parse("SET work_mem = -1"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "work_mem".into(),
-                value: SetValue::Literal("1".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_positive_sign_number() {
-        assert_eq!(
-            parse("SET work_mem = +5"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "work_mem".into(),
-                value: SetValue::Literal("5".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_negative_with_to_syntax() {
-        assert_eq!(
-            parse("SET seed TO -1"),
-            Statement::Set {
-                scope: SetScope::Session,
-                parameter: "seed".into(),
-                value: SetValue::Literal("1".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn set_local_negative_number() {
-        // LOCAL scope must still be tracked; otherwise the
-        // transaction-level GUC change leaks the wrong way.
-        assert_eq!(
-            parse("SET LOCAL work_mem = -1"),
-            Statement::Set {
-                scope: SetScope::Local,
-                parameter: "work_mem".into(),
-                value: SetValue::Literal("1".into()),
-            }
-        );
-    }
-
     // ---- SET TRANSACTION -------------------------------------------------
 
     #[test]
@@ -662,28 +418,6 @@ mod tests {
         assert_eq!(
             parse("SET SESSION CHARACTERISTICS work_mem = '1GB'"),
             Statement::Other
-        );
-    }
-
-    // ---- RESET -----------------------------------------------------------
-
-    #[test]
-    fn reset_all() {
-        assert_eq!(
-            parse("RESET ALL"),
-            Statement::Reset {
-                target: ResetTarget::All
-            }
-        );
-    }
-
-    #[test]
-    fn reset_parameter() {
-        assert_eq!(
-            parse("RESET work_mem"),
-            Statement::Reset {
-                target: ResetTarget::Parameter("work_mem".into())
-            }
         );
     }
 
@@ -1015,44 +749,9 @@ mod tests {
         assert!(
             parse("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE").is_read_write_override()
         );
-        assert!(parse("SET default_transaction_read_only = off").is_read_write_override());
-        assert!(parse("SET default_transaction_read_only = 'off'").is_read_write_override());
-        assert!(parse("SET default_transaction_read_only TO DEFAULT").is_read_write_override());
 
         assert!(!parse("BEGIN READ ONLY").is_read_write_override());
         assert!(!parse("BEGIN").is_read_write_override());
-        assert!(!parse("SET default_transaction_read_only = on").is_read_write_override());
-        assert!(!parse("SET work_mem = '1MB'").is_read_write_override());
         assert!(!parse("SELECT 1").is_read_write_override());
-    }
-
-    /// Regression: `RESET default_transaction_read_only` is
-    /// semantically identical to `SET ... TO DEFAULT` (both revert
-    /// the GUC to the compiled default, which is `off` / read-write)
-    /// and must be flagged as a read-write override so the router
-    /// rejects it on replica-routed transactions. Without this, a
-    /// client could issue RESET to silently flip the connection back
-    /// to read-write and leak that state to the next pool user.
-    #[test]
-    fn reset_default_transaction_read_only_is_override() {
-        assert!(parse("RESET default_transaction_read_only").is_read_write_override());
-        assert!(parse("reset DEFAULT_TRANSACTION_READ_ONLY").is_read_write_override());
-    }
-
-    /// Regression: `RESET ALL` sweeps every session setting including
-    /// `default_transaction_read_only`, so it has the same effect as
-    /// the targeted RESET above and must be rejected the same way.
-    #[test]
-    fn reset_all_is_override() {
-        assert!(parse("RESET ALL").is_read_write_override());
-        assert!(parse("reset all").is_read_write_override());
-    }
-
-    /// Narrow check: a RESET of an unrelated GUC is NOT an override.
-    /// Only `default_transaction_read_only` and `ALL` matter.
-    #[test]
-    fn reset_other_parameter_is_not_override() {
-        assert!(!parse("RESET work_mem").is_read_write_override());
-        assert!(!parse("RESET search_path").is_read_write_override());
     }
 }

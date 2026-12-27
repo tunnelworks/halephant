@@ -19,8 +19,8 @@ use chumsky::prelude::*;
 
 /// A lexer token.
 ///
-/// Words and literals are case-folded to lowercase by the lexer so the
-/// statement parser can compare against lowercase keywords directly.
+/// Words are case-folded to lowercase by the lexer so the statement
+/// parser can compare against lowercase keywords directly.
 /// Quoted identifiers preserve their case, matching PostgreSQL's
 /// behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,12 +30,6 @@ pub(super) enum Token {
     /// A double-quoted identifier, stored without its surrounding
     /// quotes and with case preserved.
     QuotedIdent(String),
-    /// A single-quoted string literal, stored without its surrounding
-    /// quotes and lowercased. Doubled single quotes (`''`) are
-    /// collapsed to a single literal quote.
-    Literal(String),
-    /// A numeric literal (digits only), stored verbatim.
-    Number(String),
     /// A bare `*` character, used by `UNLISTEN *`.
     Star,
     /// A `(` grouping token, used by CTE body scanning.
@@ -43,9 +37,9 @@ pub(super) enum Token {
     /// A `)` grouping token.
     RParen,
     /// Any single character the parser does not otherwise distinguish
-    /// (punctuation, `;`, `,`, `=`, operators, dollar-quoted string
-    /// bodies that have already been consumed). The parser tolerates
-    /// these as separators between known tokens.
+    /// (digits, punctuation, `;`, `,`, `=`, operators), or a whole
+    /// string literal. The parser tolerates these as separators between
+    /// known tokens.
     Other,
 }
 
@@ -70,21 +64,13 @@ type E<'src> = extra::Err<Rich<'src, char>>;
 /// Top-level parser: any number of tokens separated by noise (whitespace
 /// and comments) on both sides.
 fn sql_tokens<'src>() -> impl Parser<'src, &'src str, Vec<Token>, E<'src>> {
-    let number = any()
-        .filter(|c: &char| c.is_ascii_digit())
-        .repeated()
-        .at_least(1)
-        .to_slice()
-        .map(|s: &str| Token::Number(s.to_owned()));
-
     let token = choice((
         word(),
         double_quoted_ident(),
-        number,
         just('*').to(Token::Star),
         just('(').to(Token::LParen),
         just(')').to(Token::RParen),
-        single_quoted_string().map(Token::Literal),
+        single_quoted_string().to(Token::Other),
         dollar_quoted_string().to(Token::Other),
         // Any other single character we don't care about — keeps the
         // parser stream-aligned even when unknown punctuation appears.
@@ -188,20 +174,14 @@ fn block_comment<'src>() -> impl Parser<'src, &'src str, (), E<'src>> + Clone {
 // String literals
 // ---------------------------------------------------------------------------
 
-/// `'...'` with `''` escape sequences. Content is lowercased — the
-/// statement parser uses this to treat `'Off'` and `off` identically
-/// when resolving boolean values.
-fn single_quoted_string<'src>() -> impl Parser<'src, &'src str, String, E<'src>> + Clone {
+/// `'...'` with `''` escape sequences. The content is discarded.
+fn single_quoted_string<'src>() -> impl Parser<'src, &'src str, (), E<'src>> + Clone {
     just('\'').ignore_then(custom(|inp| {
-        let mut content = String::new();
         loop {
             match inp.next() {
-                Some('\'') if inp.peek() == Some('\'') => {
-                    inp.skip();
-                    content.push('\'');
-                }
-                Some('\'') | None => return Ok(content.to_ascii_lowercase()),
-                Some(c) => content.push(c),
+                Some('\'') if inp.peek() == Some('\'') => inp.skip(),
+                Some('\'') | None => return Ok(()),
+                Some(_) => {}
             }
         }
     }))
@@ -319,9 +299,11 @@ mod tests {
     }
 
     #[test]
-    fn single_quoted_strings_are_lowercased() {
-        assert_eq!(t("'Off'"), vec![Token::Literal("off".into())]);
-        assert_eq!(t("'it''s ok'"), vec![Token::Literal("it's ok".into())]);
+    fn single_quoted_strings_are_skipped() {
+        assert_eq!(
+            t("'it''s SELECT' WORD"),
+            vec![Token::Other, Token::Word("word".into())]
+        );
     }
 
     #[test]

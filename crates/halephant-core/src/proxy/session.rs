@@ -49,9 +49,6 @@ async fn forward_loop(
     pools: &Arc<PoolManager>,
     client_prepared: &mut ClientPrepared,
 ) -> anyhow::Result<()> {
-    // The per-backend prepared cache persists across sessions, but the
-    // reply bookkeeping must start clean for this session.
-    server.statements.reset_pending();
     // Track the latest backend transaction status so intercepted
     // messages (DEALLOCATE) can synthesize an accurate ReadyForQuery.
     let mut last_status = TransactionStatus::Idle;
@@ -95,12 +92,12 @@ async fn forward_loop(
                         rewrite_outbound(msg, client_prepared, server, pools, client).await?
                     {
                         trace!(?msg, "client -> server");
-                        server.framed.send(msg).await?;
+                        server.send(msg).await?;
                     }
                 }
                 None => return Ok(()),
             },
-            msg = server.framed.next() => match msg.transpose()? {
+            msg = server.next() => match msg? {
                 // Filter out completions that answer Parse/Close messages
                 // halephant injected on the client's behalf — same rules as
                 // transaction mode, driven by the per-connection FIFO.
@@ -114,7 +111,6 @@ async fn forward_loop(
                 },
                 Some(BackendMessage::ReadyForQuery(status)) => {
                     last_status = status;
-                    server.last_tx_status = status;
                     client.send(BackendMessage::ReadyForQuery(status)).await?;
                 }
                 Some(BackendMessage::ErrorResponse(ref err)) => {

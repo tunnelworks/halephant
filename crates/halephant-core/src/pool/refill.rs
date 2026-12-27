@@ -1,17 +1,14 @@
-//! Background connection management: warm-up, shortfall refills,
-//! scavenger ticks, and the reset-and-return path taken by
-//! [`crate::pool::types::ConnGuard::checkin`].
+//! Background connection management: warm-up, shortfall refills, and
+//! scavenger ticks.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::{Instrument, debug, warn};
 
-use crate::connections::reset::reset_connection;
-use crate::connections::server::ServerConn;
 use crate::pool::PoolManager;
 use crate::pool::candidates::ConnectSpec;
-use crate::pool::types::{ConnId, IdleConn, PoolKey};
+use crate::pool::types::{IdleConn, PoolKey};
 
 /// Maximum in-flight connection opens per call to
 /// [`PoolManager::spawn_connections`]. Because PostgreSQL's postmaster
@@ -47,11 +44,11 @@ impl PoolManager {
         debug!(opened, "warm-up complete");
     }
 
-    /// Remove idle connections that exceed `max_lifetime` or whose socket is
-    /// dead, then apply `idle_timeout` only to connections in excess of
+    /// Remove idle connections that exceed `max_lifetime` or are dead, then
+    /// apply `idle_timeout` only to connections in excess of
     /// `min_connections` for that pool entry.
     ///
-    /// `max_lifetime` and dead-socket detection always apply because those
+    /// `max_lifetime` and dead-connection detection always apply because those
     /// represent unhealthy connections. `idle_timeout` represents excess
     /// capacity that can be released — so it must respect the floor set by
     /// `min_connections`, otherwise warm-up connections decay away even when
@@ -77,11 +74,10 @@ impl PoolManager {
 
                 let before = pool.idle.len();
 
-                // Remove dead sockets and connections past max_lifetime
+                // Remove dead connections and those past max_lifetime
                 // unconditionally (regardless of min_connections floor).
                 pool.idle.retain(|idle| {
-                    idle.conn.created_at.elapsed() <= max_lifetime
-                        && crate::connections::sock::is_alive(idle.conn.framed.get_ref())
+                    idle.conn.created_at.elapsed() <= max_lifetime && idle.conn.is_silent()
                 });
 
                 // Apply idle_timeout only to excess capacity above
@@ -247,7 +243,6 @@ impl PoolManager {
                                 let mut inner = this.inner.lock();
                                 let pool = inner.pools.entry(key.clone()).or_default();
                                 pool.idle.push_back(IdleConn {
-                                    id: ConnId::next(),
                                     conn,
                                     idle_since: Instant::now(),
                                 });
@@ -320,51 +315,6 @@ impl PoolManager {
                 if let Err(e) = result {
                     warn!(%e, "scavenger refill task panicked");
                 }
-            }
-        }
-    }
-
-    pub(in crate::pool) async fn reset_and_return(
-        self: &Arc<Self>,
-        key: PoolKey,
-        id: ConnId,
-        mut conn: ServerConn,
-    ) {
-        match reset_connection(&mut conn).await {
-            Ok(()) => {
-                let returned = {
-                    let mut inner = self.inner.lock();
-                    if let Some(pool) = inner.pools.get_mut(&key) {
-                        pool.resetting.remove(&id);
-                        pool.idle.push_back(IdleConn {
-                            id,
-                            conn,
-                            idle_since: Instant::now(),
-                        });
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if returned {
-                    self.wake_one_for_node(&key);
-                }
-            }
-            Err(e) => {
-                debug!(
-                    node = key.node,
-                    database = key.database,
-                    user = key.user,
-                    %e,
-                    "reset failed, discarding connection"
-                );
-                {
-                    let mut inner = self.inner.lock();
-                    if let Some(pool) = inner.pools.get_mut(&key) {
-                        pool.resetting.remove(&id);
-                    }
-                }
-                self.wake_one_for_node(&key);
             }
         }
     }

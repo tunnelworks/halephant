@@ -3,6 +3,10 @@
 //! Speaks enough of the wire protocol to test halephant's proxy behavior:
 //! startup handshake (trust auth), simple query responses, and extended query
 //! protocol. Configurable to return canned responses or simulate failures.
+//!
+//! The text of a query steers its reply: `SELECT 'x'` returns the row `x`,
+//! `SET client_encoding = 'x'` reports the value `x`, and the replies to a text
+//! with `held` in it wait for the next other text.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -56,6 +60,12 @@ pub(crate) enum MockBehavior {
     ErrorOnStartup { code: String, message: String },
     /// Send the message right before the `ReadyForQuery` that ends startup.
     BeforeReady(BackendMessage),
+    /// Send the message together with the `ReadyForQuery` that ends startup, right behind it.
+    AfterReady(BackendMessage),
+    /// Answer the reset between two clients without its row.
+    ResetWithoutValue,
+    /// Never answer the reset between two clients.
+    SilentReset,
 }
 
 /// Build a SCRAM verifier from a plaintext password for testing.
@@ -138,14 +148,14 @@ impl MockPg {
                     result = listener.accept() => {
                         let (stream, _) = result.unwrap();
                         stream.set_nodelay(true).unwrap();
-                        count.fetch_add(1, Ordering::Relaxed);
+                        let process_id = count.fetch_add(1, Ordering::Relaxed) + 1;
                         let behavior = behavior.clone();
                         let queries = Arc::clone(&queries_for_task);
                         let parses = Arc::clone(&parses_for_task);
                         let closes = Arc::clone(&closes_for_task);
                         let users = Arc::clone(&users_for_task);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, behavior, is_replica, response_delay, queries, parses, closes, users).await {
+                            if let Err(e) = handle_connection(stream, process_id, behavior, is_replica, response_delay, queries, parses, closes, users).await {
                                 let _ = e;
                             }
                         });
@@ -211,6 +221,7 @@ impl MockPg {
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: TcpStream,
+    process_id: u32,
     behavior: MockBehavior,
     is_replica: bool,
     response_delay: Duration,
@@ -264,16 +275,21 @@ async fn handle_connection(
         value: "UTF8".into(),
     })
     .await?;
+    conn.feed(client_encoding("UTF8")).await?;
     conn.feed(BackendMessage::BackendKeyData {
-        process_id: 1,
+        process_id: process_id as i32,
         secret_key: 1,
     })
     .await?;
     if let MockBehavior::BeforeReady(msg) = &behavior {
         conn.feed(msg.clone()).await?;
     }
-    conn.send(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
+    conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
         .await?;
+    if let MockBehavior::AfterReady(msg) = &behavior {
+        conn.feed(msg.clone()).await?;
+    }
+    conn.flush().await?;
 
     if matches!(behavior, MockBehavior::CloseAfterStartup) {
         return Ok(());
@@ -283,9 +299,9 @@ async fn handle_connection(
     let mut in_transaction = false;
     // Statement names currently prepared on this backend connection,
     // mirroring real PostgreSQL: a non-empty name can only be prepared
-    // once until closed. Persists across the connection's lifetime
-    // (including pool checkin/reset, which never deallocates).
+    // once until closed or deallocated.
     let mut prepared_names: HashSet<String> = HashSet::new();
+    let mut held = false;
 
     loop {
         let Some(msg) = conn.next().await.transpose()? else {
@@ -296,6 +312,12 @@ async fn handle_connection(
         // follow-on messages reach the proxy before any reply does.
         if !response_delay.is_zero() {
             tokio::time::sleep(response_delay).await;
+        }
+
+        match &msg {
+            FrontendMessage::Query(text) => held = text.contains("held"),
+            FrontendMessage::Parse(parse) => held = parse.query.contains("held"),
+            _ => {}
         }
 
         match msg {
@@ -311,13 +333,17 @@ async fn handle_connection(
                 }
 
                 let q_upper = q.to_ascii_uppercase();
+                let reset = q_upper.starts_with("CLOSE ALL");
+                if reset && matches!(behavior, MockBehavior::SilentReset) {
+                    continue;
+                }
 
                 // Handle transaction control.
                 if q_upper.starts_with("BEGIN") || q_upper.starts_with("START") {
                     in_transaction = true;
                     conn.feed(BackendMessage::CommandComplete("BEGIN".into()))
                         .await?;
-                    conn.send(BackendMessage::ReadyForQuery(
+                    conn.feed(BackendMessage::ReadyForQuery(
                         TransactionStatus::InTransaction,
                     ))
                     .await?;
@@ -325,13 +351,13 @@ async fn handle_connection(
                     in_transaction = false;
                     conn.feed(BackendMessage::CommandComplete("COMMIT".into()))
                         .await?;
-                    conn.send(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
+                    conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
                         .await?;
                 } else if q_upper.starts_with("ROLLBACK") || q_upper.starts_with("ABORT") {
                     in_transaction = false;
                     conn.feed(BackendMessage::CommandComplete("ROLLBACK".into()))
                         .await?;
-                    conn.send(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
+                    conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
                         .await?;
                 } else {
                     // Handle multi-statement reset queries (CLOSE ALL; UNLISTEN *; etc.)
@@ -348,12 +374,27 @@ async fn handle_connection(
                                     b"f".to_vec()
                                 };
                                 conn.feed(BackendMessage::DataRow(vec![Some(val)])).await?;
+                            } else if let Some(literal) = stmt.split('\'').nth(1)
+                                && !(reset && matches!(behavior, MockBehavior::ResetWithoutValue))
+                            {
+                                conn.feed(BackendMessage::DataRow(vec![Some(literal.into())]))
+                                    .await?;
                             }
                             conn.feed(BackendMessage::CommandComplete("SELECT 1".into()))
                                 .await?;
                         } else {
+                            if trimmed == "DEALLOCATE ALL" {
+                                prepared_names.clear();
+                            }
                             let tag = trimmed.split_whitespace().next().unwrap_or("OK").to_owned();
                             conn.feed(BackendMessage::CommandComplete(tag)).await?;
+                            if matches!(trimmed.as_str(), "RESET ALL" | "RESET CLIENT_ENCODING") {
+                                conn.feed(client_encoding("UTF8")).await?;
+                            } else if trimmed.starts_with("SET CLIENT_ENCODING")
+                                && let Some(value) = stmt.split('\'').nth(1)
+                            {
+                                conn.feed(client_encoding(value)).await?;
+                            }
                         }
                     }
                     let status = if in_transaction {
@@ -361,7 +402,7 @@ async fn handle_connection(
                     } else {
                         TransactionStatus::Idle
                     };
-                    conn.send(BackendMessage::ReadyForQuery(status)).await?;
+                    conn.feed(BackendMessage::ReadyForQuery(status)).await?;
                 }
             }
 
@@ -370,30 +411,29 @@ async fn handle_connection(
                 // A query containing "INVALID" fails at Parse time, like a
                 // syntax/type error, and is NOT recorded as prepared.
                 if parse.query.to_ascii_uppercase().contains("INVALID") {
-                    conn.send(BackendMessage::ErrorResponse(parse_failed(&parse.query)))
+                    conn.feed(BackendMessage::ErrorResponse(parse_failed(&parse.query)))
                         .await?;
                 } else if !parse.name.is_empty() && !prepared_names.insert(parse.name.clone()) {
                     // A non-empty name already prepared on this connection
                     // draws 42P05, exactly as PostgreSQL does. This is what
                     // makes session-mode backend reuse (Issue 2) observable.
-                    conn.send(BackendMessage::ErrorResponse(duplicate_prepared(
+                    conn.feed(BackendMessage::ErrorResponse(duplicate_prepared(
                         &parse.name,
                     )))
                     .await?;
                 } else {
-                    conn.send(BackendMessage::ParseComplete).await?;
+                    conn.feed(BackendMessage::ParseComplete).await?;
                 }
             }
             FrontendMessage::Bind(_) => {
-                conn.send(BackendMessage::BindComplete).await?;
+                conn.feed(BackendMessage::BindComplete).await?;
             }
             FrontendMessage::Describe(_) => {
-                conn.send(BackendMessage::RowDescription(vec![])).await?;
+                conn.feed(BackendMessage::RowDescription(vec![])).await?;
             }
             FrontendMessage::Execute(_) => {
                 conn.feed(BackendMessage::CommandComplete("SELECT 0".into()))
                     .await?;
-                // ReadyForQuery is sent by the Sync handler that follows.
             }
             FrontendMessage::Sync => {
                 let status = if in_transaction {
@@ -401,7 +441,7 @@ async fn handle_connection(
                 } else {
                     TransactionStatus::Idle
                 };
-                conn.send(BackendMessage::ReadyForQuery(status)).await?;
+                conn.feed(BackendMessage::ReadyForQuery(status)).await?;
             }
             FrontendMessage::Close(ref close) => {
                 received_closes.lock().push(close.name.clone());
@@ -410,10 +450,21 @@ async fn handle_connection(
                 if close.kind == TargetKind::Statement {
                     prepared_names.remove(&close.name);
                 }
-                conn.send(BackendMessage::CloseComplete).await?;
+                conn.feed(BackendMessage::CloseComplete).await?;
             }
             _ => {}
         }
+
+        if !held {
+            SinkExt::<BackendMessage>::flush(&mut conn).await?;
+        }
+    }
+}
+
+fn client_encoding(value: &str) -> BackendMessage {
+    BackendMessage::ParameterStatus {
+        name: "client_encoding".into(),
+        value: value.into(),
     }
 }
 

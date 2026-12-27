@@ -81,52 +81,6 @@ fn transaction_control() {
 }
 
 #[test]
-fn session_commands() {
-    use halephant_core::sql::{ResetTarget, SetScope, SetValue};
-
-    assert_eq!(
-        parse("SET search_path TO public"),
-        Statement::Set {
-            scope: SetScope::Session,
-            parameter: "search_path".into(),
-            value: SetValue::Literal("public".into()),
-        }
-    );
-    assert_eq!(
-        parse("SET LOCAL timezone = 'UTC'"),
-        Statement::Set {
-            scope: SetScope::Local,
-            parameter: "timezone".into(),
-            value: SetValue::Literal("utc".into()),
-        }
-    );
-    assert_eq!(
-        parse("RESET ALL"),
-        Statement::Reset {
-            target: ResetTarget::All
-        }
-    );
-    assert_eq!(
-        parse("RESET search_path"),
-        Statement::Reset {
-            target: ResetTarget::Parameter("search_path".into())
-        }
-    );
-    assert_eq!(
-        parse("DISCARD ALL"),
-        Statement::Discard {
-            target: halephant_core::sql::DiscardTarget::All
-        }
-    );
-    assert_eq!(
-        parse("DISCARD PLANS"),
-        Statement::Discard {
-            target: halephant_core::sql::DiscardTarget::Plans
-        }
-    );
-}
-
-#[test]
 fn copy_command() {
     assert_eq!(parse("COPY t FROM STDIN"), Statement::Copy);
     assert_eq!(parse("COPY t TO STDOUT"), Statement::Copy);
@@ -148,6 +102,8 @@ fn ddl_and_other() {
     assert_eq!(parse("ANALYZE t"), Statement::Other);
     assert_eq!(parse("EXPLAIN SELECT 1"), Statement::Other);
     assert_eq!(parse("DO $$ BEGIN NULL; END $$"), Statement::Other);
+    assert_eq!(parse("SET SESSION work_mem = '1GB'"), Statement::Other);
+    assert_eq!(parse("RESET ALL"), Statement::Other);
 }
 
 // ---------------------------------------------------------------------------
@@ -379,9 +335,7 @@ fn only_string_literal() {
 
 #[test]
 fn read_only_classification() {
-    use halephant_core::sql::{
-        ResetTarget, SetScope, SetValue, TransactionOptions, UnlistenTarget,
-    };
+    use halephant_core::sql::{TransactionOptions, UnlistenTarget};
 
     assert!(Statement::Select.is_read_only());
     assert!(!Statement::Insert.is_read_only());
@@ -395,14 +349,6 @@ fn read_only_classification() {
     );
     assert!(!Statement::Commit.is_read_only());
     assert!(!Statement::Rollback.is_read_only());
-    assert!(
-        !Statement::Set {
-            scope: SetScope::Session,
-            parameter: "x".into(),
-            value: SetValue::Literal("y".into()),
-        }
-        .is_read_only()
-    );
     assert!(!Statement::Copy.is_read_only());
     assert!(
         !Statement::Listen {
@@ -413,12 +359,6 @@ fn read_only_classification() {
     assert!(
         !Statement::Unlisten {
             target: UnlistenTarget::Star,
-        }
-        .is_read_only()
-    );
-    assert!(
-        !Statement::Reset {
-            target: ResetTarget::All,
         }
         .is_read_only()
     );

@@ -3,15 +3,19 @@
 mod mock_pg;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use arc_swap::ArcSwap;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::future::try_join_all;
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
 
 use halephant_core::auth::Authenticator;
 use halephant_core::config::Config;
-use halephant_core::config::cluster::pool::ListenMode;
+use halephant_core::config::cluster::pool::{ListenMode, PoolMode};
+use halephant_core::connections::server::Reply;
 use halephant_core::pool::PoolManager;
 use halephant_core::pool::types::{CheckoutError, classify_checkout_error};
 use halephant_core::proto::backend::{BackendMessage, NoticeFields};
@@ -56,6 +60,25 @@ fn test_config_max(node_addr: &str, max: u32) -> Config {
         r#"
         [server]
         checkout_timeout = "{TEST_CHECKOUT_TIMEOUT}"
+
+        [cluster.test]
+        nodes = ["{node_addr}"]
+
+        [cluster.test.pool.testdb]
+        max_connections = {{ primary = {max} }}
+
+        [cluster.test.pool.testdb.user.testuser]
+    "#
+    ))
+    .unwrap()
+}
+
+/// A pool of `max` connections, whose clients wait for them.
+fn test_config_shared(node_addr: &str, max: u32) -> Config {
+    Config::parse(&format!(
+        r#"
+        [server]
+        checkout_timeout = "1m"
 
         [cluster.test]
         nodes = ["{node_addr}"]
@@ -183,6 +206,19 @@ fn spawn_tx_forward(
     })
 }
 
+/// Run session::forward in a background task and return its handle.
+fn spawn_session_forward(
+    proxy_stream: TcpStream,
+    pools: Arc<PoolManager>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        let client = test_client_guard();
+        let mut guard = pools.checkout(&client, "testdb", "testuser", false).await?;
+        let mut proxy_client = Framed::new(proxy_stream, FrontendCodec::post_startup());
+        halephant_core::proxy::session::forward(&mut proxy_client, guard.conn(), &pools).await
+    })
+}
+
 /// Send a simple query and collect all response messages until ReadyForQuery.
 async fn query_collect(
     client: &mut Framed<TcpStream, BackendCodec>,
@@ -257,7 +293,7 @@ async fn connection_reuse() {
     let _ = query_collect(&mut client, "SELECT 1").await;
     assert_eq!(mock.connections(), 1, "first query opens one connection");
 
-    // Second query — should reuse the connection after checkin + reset.
+    // Second query — should reuse the connection after its reset.
     // Poll until the background reset returns a connection to the idle pool.
     // Each attempt snapshots the mock's connection count before and after; if
     // the count doesn't increase, checkout reused an idle connection.
@@ -313,7 +349,6 @@ async fn pool_exhaustion() {
         "error should mention checkout timeout, got: {err}"
     );
 
-    // Drop the first guard (discards connection).
     drop(guard);
     mock.stop().await;
 }
@@ -944,7 +979,7 @@ async fn scavenger_releases_excess_above_floor() {
     assert_eq!(total_idle(&pools), 2, "warm-up populates the floor");
 
     // Burst: 3 concurrent checkouts. The first 2 reuse warm-up connections;
-    // the 3rd opens a fresh one. After every checkin, all 3 return to idle.
+    // the 3rd opens a fresh one. After every drop, all 3 return to idle.
     let client = test_client_guard();
     let mut guards = Vec::new();
     for _ in 0..3 {
@@ -956,11 +991,11 @@ async fn scavenger_releases_excess_above_floor() {
         );
     }
     for guard in guards {
-        guard.checkin();
+        drop(guard);
     }
 
-    // Wait for the background reset+checkin to drop the burst connections
-    // back into the idle queue.
+    // Wait for the background reset to put the burst connections back
+    // into the idle queue.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     while total_idle(&pools) < 3 {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -981,6 +1016,344 @@ async fn scavenger_releases_excess_above_floor() {
         "scavenger should release excess down to the floor",
     );
 
+    mock.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// A connection between two clients
+// ---------------------------------------------------------------------------
+
+/// The backend process that serves the next client of a pool with a single connection.
+async fn next_process(pools: &Arc<PoolManager>) -> i32 {
+    let client = test_client_guard();
+    let mut guard = pools
+        .checkout(&client, "testdb", "testuser", false)
+        .await
+        .unwrap();
+    guard.conn().backend_key.0
+}
+
+/// Lets a client send `messages` and the bytes of `tail` and leave, and returns the backend process
+/// that serves the next client. The client waits only for the reply to a `BEGIN`.
+async fn process_after(mode: PoolMode, messages: Vec<FrontendMessage>, tail: &[u8]) -> i32 {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    let (client_tcp, proxy_tcp) = tcp_pair().await;
+    let forward = match mode {
+        PoolMode::Transaction => {
+            spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false)
+        }
+        PoolMode::Session => spawn_session_forward(proxy_tcp, Arc::clone(&pools)),
+    };
+
+    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    for message in messages {
+        let begin = matches!(&message, FrontendMessage::Query(text) if text == "BEGIN");
+        client.send(message).await.unwrap();
+        if begin {
+            collect_until_ready(&mut client).await;
+        }
+    }
+    client.get_mut().write_all(tail).await.unwrap();
+    drop(client);
+    let _ = forward.await.unwrap();
+
+    let process = next_process(&pools).await;
+    mock.stop().await;
+    process
+}
+
+fn parse(query: &str) -> FrontendMessage {
+    FrontendMessage::Parse(halephant_core::proto::frontend::Parse {
+        name: String::new(),
+        query: query.into(),
+        param_types: vec![],
+    })
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_inside_a_batch_costs_its_connection() {
+    use FrontendMessage::{CopyData, Flush, Query, Sync};
+
+    let held = || parse("SELECT 'held'");
+    let begin = || Query("BEGIN".into());
+    let mut reused = Vec::new();
+    for mode in [PoolMode::Transaction, PoolMode::Session] {
+        for (point, messages, tail) in [
+            ("after Parse", vec![held()], &b""[..]),
+            ("after Flush", vec![held(), Flush], b""),
+            (
+                "after Sync in a transaction",
+                vec![begin(), held(), Sync],
+                b"",
+            ),
+            ("inside a frame", vec![held()], b"Q\0\0\0\x20SELECT"),
+            ("inside a transaction", vec![begin()], b""),
+            (
+                "inside a copy",
+                vec![
+                    Query("COPY t FROM STDIN -- held".into()),
+                    CopyData(vec![b'1']),
+                ],
+                b"",
+            ),
+        ] {
+            if process_after(mode, messages, tail).await == 1 {
+                reused.push((mode, point));
+            }
+        }
+    }
+
+    // In transaction mode, halephant reads a client again only after the reply to its `Sync`.
+    if process_after(PoolMode::Session, vec![held(), Sync], b"").await == 1 {
+        reused.push((PoolMode::Session, "after Sync in autocommit"));
+    }
+    assert_eq!(reused, []);
+}
+
+#[tokio::test]
+async fn a_connection_at_rest_is_reused() {
+    assert_eq!(process_after(PoolMode::Session, vec![], b"").await, 1);
+    let batch = vec![parse("SELECT 1"), FrontendMessage::Sync];
+    assert_eq!(process_after(PoolMode::Transaction, batch, b"").await, 1);
+}
+
+/// A connection that comes back goes straight to a client that waits, on another thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_limit_holds_while_connections_change_hands() {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 4), &mock);
+    let held = Arc::new(AtomicU32::new(0));
+
+    let clients = (0..64).map(|_| {
+        let (pools, held) = (Arc::clone(&pools), Arc::clone(&held));
+        tokio::spawn(async move {
+            let client = test_client_guard();
+            let mut peak = 0;
+            for _ in 0..100 {
+                let guard = pools
+                    .checkout(&client, "testdb", "testuser", false)
+                    .await
+                    .unwrap();
+                peak = peak.max(held.fetch_add(1, Ordering::SeqCst) + 1);
+                tokio::task::yield_now().await;
+                held.fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
+            }
+            peak
+        })
+    });
+    let peaks = try_join_all(clients).await.unwrap();
+    assert!(
+        peaks.iter().all(|peak| *peak <= 4),
+        "held at once: {peaks:?}"
+    );
+    assert!(mock.connections() <= 4, "{} opened", mock.connections());
+    mock.stop().await;
+}
+
+/// A write that ends inside a frame leaves a stream that no later message can use.
+#[tokio::test]
+async fn a_dropped_write_costs_its_connection() {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    let client = test_client_guard();
+    let mut guard = pools
+        .checkout(&client, "testdb", "testuser", false)
+        .await
+        .unwrap();
+
+    let message = FrontendMessage::Query("x".repeat(1 << 26));
+    assert!(guard.conn().send(message).now_or_never().is_none());
+    drop(guard);
+
+    assert_eq!(next_process(&pools).await, 2);
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn a_guard_that_drops_outside_of_a_runtime_closes_its_connection() {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    let client = test_client_guard();
+    let guard = pools
+        .checkout(&client, "testdb", "testuser", false)
+        .await
+        .unwrap();
+
+    std::thread::spawn(move || drop(guard)).join().unwrap();
+
+    assert_eq!(next_process(&pools).await, 2);
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn the_reset_reads_past_stale_replies() {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    let client = test_client_guard();
+
+    let mut guard = pools
+        .checkout(&client, "testdb", "testuser", false)
+        .await
+        .unwrap();
+    for text in ["SELECT 'first'", "SELECT 'held 1'", "SELECT 'held 2'"] {
+        guard
+            .conn()
+            .send(FrontendMessage::Query(text.into()))
+            .await
+            .unwrap();
+    }
+    while !guard.conn().at_rest() {
+        guard.conn().next().await.unwrap();
+    }
+    guard.conn().statements.note_reprepare("held 2");
+    drop(guard);
+
+    let mut guard = pools
+        .checkout(&client, "testdb", "testuser", false)
+        .await
+        .unwrap();
+    assert_eq!(guard.conn().backend_key.0, 1);
+    assert_eq!(guard.conn().statements.next_parse_reply(), Reply::Forward);
+    guard
+        .conn()
+        .send(FrontendMessage::Query("SELECT 'own'".into()))
+        .await
+        .unwrap();
+    let row = loop {
+        if let Some(BackendMessage::DataRow(row)) = guard.conn().next().await.unwrap() {
+            break row;
+        }
+    };
+    assert_eq!(row, [Some(b"own".to_vec())]);
+    mock.stop().await;
+}
+
+/// How long the reset of a connection takes on the paused clock, and the backend process that
+/// serves the next client.
+async fn after_reset(behavior: MockBehavior) -> (std::time::Duration, i32) {
+    let mock = MockPg::start(behavior).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    next_process(&pools).await;
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    while pools
+        .pool_stats()
+        .iter()
+        .any(|(_, s)| s.active + s.resetting > 0)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(start.elapsed().as_secs() < 60, "the reset never ends");
+    }
+    let took = start.elapsed();
+    tokio::time::resume();
+
+    let process = next_process(&pools).await;
+    mock.stop().await;
+    (took, process)
+}
+
+#[tokio::test]
+async fn a_reset_without_its_value_closes_the_connection() {
+    let (_, process) = after_reset(MockBehavior::ResetWithoutValue).await;
+    assert_eq!(process, 2);
+}
+
+#[tokio::test]
+async fn a_silent_reset_ends_after_its_deadline() {
+    let (took, process) = after_reset(MockBehavior::SilentReset).await;
+    assert_eq!(took.as_secs(), 5);
+    assert_eq!(process, 2);
+}
+
+#[tokio::test]
+async fn an_idle_connection_with_bytes_is_dead() {
+    let mock = MockPg::start(MockBehavior::AfterReady(BackendMessage::ErrorResponse(
+        message_fields("terminating connection due to idle-session timeout"),
+    )))
+    .await;
+    let (pools, _config) = setup_pool_with_config(test_config_alias(&mock.addr(), 1), &mock);
+
+    pools.warm_up().await;
+    assert_eq!(pools.scavenge_idle(), 1);
+
+    pools.warm_up().await;
+    let mut guard = pools
+        .checkout(&test_client_guard(), "testdb", "app", false)
+        .await
+        .unwrap();
+    assert_eq!(guard.conn().backend_key.0, 3);
+    drop(guard);
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn sql_level_statements_end_with_their_client() {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    let (client_tcp, proxy_tcp) = tcp_pair().await;
+    let forward = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
+    let mut client = Framed::new(client_tcp, BackendCodec::new());
+
+    extended_query(&mut client, "", "SELECT 1").await;
+    query_collect(&mut client, "PREPARE p AS SELECT 1").await;
+    extended_query(&mut client, "", "SELECT 1").await;
+    drop(client);
+    forward.await.unwrap().unwrap();
+    next_process(&pools).await;
+
+    let deallocates: Vec<bool> = mock
+        .received_queries()
+        .iter()
+        .filter(|text| text.starts_with("CLOSE ALL"))
+        .map(|text| text.ends_with("DEALLOCATE ALL"))
+        .collect();
+    assert_eq!(deallocates, [false, true, false]);
+    assert_eq!(
+        mock.received_parses().len(),
+        2,
+        "the statement cache must follow the DEALLOCATE ALL"
+    );
+    mock.stop().await;
+}
+
+/// The driver encodes its next statement by the last value that it saw.
+#[tokio::test]
+async fn a_client_learns_that_a_reported_setting_ended() {
+    let mock = MockPg::start(MockBehavior::Ok).await;
+    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
+    let (client_tcp, proxy_tcp) = tcp_pair().await;
+    let forward = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
+    let mut client = Framed::new(client_tcp, BackendCodec::new());
+
+    for (query, reported) in [
+        ("SET client_encoding = 'LATIN1'", &["LATIN1", "UTF8"][..]),
+        ("BEGIN", &[]),
+        ("SET client_encoding = 'LATIN1'", &["LATIN1"]),
+        ("COMMIT", &["UTF8"]),
+        ("BEGIN", &[]),
+        ("SET client_encoding = 'LATIN1'", &["LATIN1"]),
+        ("RESET client_encoding", &["UTF8"]),
+        ("COMMIT", &[]),
+        ("LISTEN pinned", &[]),
+        ("SET client_encoding = 'LATIN1'", &["LATIN1"]),
+        ("UNLISTEN *", &["UTF8"]),
+    ] {
+        let messages = query_collect(&mut client, query).await;
+        let values: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| match message {
+                BackendMessage::ParameterStatus { value, .. } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, reported, "{query}");
+    }
+
+    drop(client);
+    forward.await.unwrap().unwrap();
     mock.stop().await;
 }
 
@@ -1207,10 +1580,10 @@ async fn read_only_falls_back_to_primary_when_replicas_full() {
 // ---------------------------------------------------------------------------
 
 /// A waiter queued on an exhausted pool is woken when an active
-/// connection is returned via `checkin`, and the returning connection
+/// connection returns to the pool, and the returning connection
 /// is handed to the waiter instead of staying idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queue_wakes_waiter_on_checkin() {
+async fn queue_wakes_waiter_on_return() {
     let mock = MockPg::start(MockBehavior::Ok).await;
     // Long checkout_timeout so the test blocks on wakeup, not timeout.
     let toml = format!(
@@ -1256,7 +1629,7 @@ async fn queue_wakes_waiter_on_checkin() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // Return guard1 — this should wake the waiter.
-    guard1.checkin();
+    drop(guard1);
 
     // Waiter should resolve successfully within a reasonable time.
     let guard2 = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
@@ -1365,12 +1738,12 @@ async fn queue_is_fifo() {
     wait_for_depth(2).await;
 
     // Release the initial slot. Waiter A should wake first.
-    guard0.checkin();
+    drop(guard0);
     let (a_order, guard_a) = waiter_a.await.unwrap();
     assert_eq!(a_order, 0, "waiter A (enqueued first) should wake first");
 
     // Release A's slot. Waiter B should wake next.
-    guard_a.checkin();
+    drop(guard_a);
     let (b_order, guard_b) = waiter_b.await.unwrap();
     assert_eq!(b_order, 1, "waiter B (enqueued second) should wake second");
 
@@ -1500,7 +1873,7 @@ async fn queue_skips_cancelled_waiter() {
 
     // Release the slot. wake_one_for_node should skip the cancelled
     // sender and wake the real waiter.
-    guard0.checkin();
+    drop(guard0);
 
     let guard = tokio::time::timeout(std::time::Duration::from_secs(2), real)
         .await
@@ -1578,7 +1951,7 @@ async fn queue_replica_is_shared() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     // Release replica A. Waiter 1 should wake.
-    guard_a.checkin();
+    drop(guard_a);
     let g1 = tokio::time::timeout(std::time::Duration::from_secs(2), waiter1)
         .await
         .expect("waiter1 did not wake within 2s")
@@ -1586,7 +1959,7 @@ async fn queue_replica_is_shared() {
         .expect("waiter1 checkout should succeed");
 
     // Release replica B. Waiter 2 should wake.
-    guard_b.checkin();
+    drop(guard_b);
     let g2 = tokio::time::timeout(std::time::Duration::from_secs(2), waiter2)
         .await
         .expect("waiter2 did not wake within 2s")
@@ -1765,7 +2138,7 @@ async fn waiting_for_is_populated_during_wait() {
     // Release the slot. The waiter should succeed, and after wakeup
     // the registry entry should show state == Idle and
     // waiting_for == None.
-    guard0.checkin();
+    drop(guard0);
     let (held_client, result) = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
         .await
         .expect("waiter did not wake")
@@ -3257,10 +3630,10 @@ async fn user_limit_within_pool_limit() {
 }
 
 /// When userA holds the last pool-level slot and userB is queued,
-/// checkin of userA's connection must wake userB — not just userA's
+/// return of userA's connection must wake userB — not just userA's
 /// (empty) queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_user_wake_on_pool_level_checkin() {
+async fn cross_user_wake_on_pool_level_return() {
     let mock = MockPg::start(MockBehavior::Ok).await;
     let cfg = Config::parse(&format!(
         r#"
@@ -3299,7 +3672,7 @@ async fn cross_user_wake_on_pool_level_checkin() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // Return userA's connection — this must wake userB.
-    guard_a.checkin();
+    drop(guard_a);
 
     // userB should succeed well within the 2s timeout.
     let result = tokio::time::timeout(std::time::Duration::from_secs(1), userb_handle)
@@ -3309,7 +3682,7 @@ async fn cross_user_wake_on_pool_level_checkin() {
 
     assert!(
         result.is_ok(),
-        "userB checkout should succeed after userA checkin, got: {:?}",
+        "userB checkout should succeed after the return of userA, got: {:?}",
         result.err()
     );
 
@@ -3435,7 +3808,7 @@ async fn collect_until_ready(client: &mut Framed<TcpStream, BackendCodec>) -> Ve
 }
 
 /// Poll until the pool holds at least `want` idle connections, proving the
-/// background reset-and-checkin completed. Panics after 2 s.
+/// background reset completed. Panics after 2 s.
 async fn wait_for_idle(pools: &PoolManager, want: u32) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     while total_idle(pools) < want {
@@ -3531,71 +3904,6 @@ async fn pipelined_explicit_transaction_batches_flow_on_one_backend() {
         mock.connections(),
         1,
         "the explicit transaction must hold a single backend"
-    );
-
-    client.send(FrontendMessage::Terminate).await.unwrap();
-    handle.await.unwrap().unwrap();
-    mock.stop().await;
-}
-
-/// A `SET` sent through the simple query protocol executes immediately, so
-/// halephant tracks the variable and RESETs it when the connection returns
-/// to the pool. Positive control for the Parse-carried case below.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn set_via_query_is_reset_on_checkin() {
-    let mock = MockPg::start(MockBehavior::Ok).await;
-    let (pools, _config) = setup_pool(&mock);
-    let (client_tcp, proxy_tcp) = tcp_pair().await;
-
-    let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
-
-    let _ = query_collect(&mut client, "SET application_name TO 'trackme'").await;
-
-    // The reset round trip completes before the connection reaches the
-    // idle pool, so received_queries is settled once idle appears.
-    wait_for_idle(&pools, 1).await;
-    let received = mock.received_queries();
-    assert!(
-        received
-            .iter()
-            .any(|q| q.contains("RESET application_name")),
-        "checkin must RESET the session-SET variable, got: {received:?}"
-    );
-
-    client.send(FrontendMessage::Terminate).await.unwrap();
-    handle.await.unwrap().unwrap();
-    mock.stop().await;
-}
-
-/// A `SET` carried inside an extended-protocol `Parse` is prepared, not
-/// executed, so halephant must NOT track it: the checkin reset would
-/// otherwise RESET a variable the session never actually set. Guards the
-/// protocol boundary of the SET tracker (simple-protocol `Query`
-/// statements only).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn set_via_parse_is_not_tracked_for_reset() {
-    let mock = MockPg::start(MockBehavior::Ok).await;
-    let (pools, _config) = setup_pool(&mock);
-    let (client_tcp, proxy_tcp) = tcp_pair().await;
-
-    let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
-
-    extended_query(
-        &mut client,
-        "set_stmt",
-        "SET application_name TO 'untracked'",
-    )
-    .await;
-
-    wait_for_idle(&pools, 1).await;
-    let received = mock.received_queries();
-    assert!(
-        !received
-            .iter()
-            .any(|q| q.contains("RESET application_name")),
-        "a Parse-carried SET must not be tracked for reset, got: {received:?}"
     );
 
     client.send(FrontendMessage::Terminate).await.unwrap();

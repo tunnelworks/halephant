@@ -14,6 +14,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 chumsky = { workspace = true }
 futures-util = { workspace = true }
+getrandom = { workspace = true }
 jiff = { workspace = true }
 moka = { workspace = true }
 opentelemetry = { workspace = true }
@@ -35,6 +36,7 @@ utoipa-scalar = { workspace = true }
 hmac = { workspace = true }
 pbkdf2 = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

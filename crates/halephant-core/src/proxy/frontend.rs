@@ -248,9 +248,6 @@ async fn forward_inner(
                         span.record("otel.status_description", e.to_string().as_str());
                     }
                 }
-                if result.is_ok() {
-                    guard.checkin();
-                }
                 result
             }
             .instrument(info_span!(
@@ -265,7 +262,7 @@ async fn forward_inner(
             .await
         }
         PoolMode::Transaction => {
-            guard.checkin();
+            drop(guard);
             proxy::transaction::forward(
                 &mut client,
                 pools,

@@ -3,19 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_util::codec::Framed;
 use tracing::{Instrument, debug, info, trace, warn};
 
 use crate::auth::pgpass::Pgpass;
 use crate::config::Config;
 use crate::config::cluster::pool::user::UserParameters;
-use crate::connections::server as connections_server;
+use crate::connections::server::{ServerConn, connect_server};
 use crate::proto::backend::BackendMessage;
-use crate::proto::codec::BackendCodec;
 use crate::proto::frontend::FrontendMessage;
 
 // ---------------------------------------------------------------------------
@@ -300,7 +296,7 @@ async fn check_node(
     connect_timeout: Duration,
 ) -> anyhow::Result<bool> {
     let params = UserParameters::default();
-    let mut conn = connections_server::connect_server(
+    let mut conn = connect_server(
         addr,
         admin_database,
         admin_user,
@@ -311,9 +307,9 @@ async fn check_node(
     )
     .await?;
 
-    let is_recovery = run_role_query(&mut conn.framed).await?;
+    let is_recovery = run_role_query(&mut conn).await?;
 
-    let _ = conn.framed.send(FrontendMessage::Terminate).await;
+    let _ = conn.send(FrontendMessage::Terminate).await;
 
     let span = tracing::Span::current();
     span.record("otel.status_code", "OK");
@@ -325,14 +321,13 @@ async fn check_node(
     otel.status_code,
     otel.status_description,
 ))]
-async fn run_role_query(framed: &mut Framed<TcpStream, BackendCodec>) -> anyhow::Result<bool> {
-    framed
-        .send(FrontendMessage::Query("SELECT pg_is_in_recovery()".into()))
+async fn run_role_query(conn: &mut ServerConn) -> anyhow::Result<bool> {
+    conn.send(FrontendMessage::Query("SELECT pg_is_in_recovery()".into()))
         .await?;
 
     let mut is_recovery = false;
     loop {
-        match framed.next().await.transpose()? {
+        match conn.next().await? {
             Some(BackendMessage::DataRow(cols)) => {
                 if let Some(Some(val)) = cols.first() {
                     is_recovery = val == b"t";

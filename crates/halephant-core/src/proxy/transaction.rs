@@ -26,55 +26,20 @@ use crate::proxy::intercept::{
 use crate::proxy::prepared::{ClientPrepared, PreparedGuard, rewrite_outbound};
 use crate::sql;
 
-/// Track session-state-affecting commands on the server connection so
-/// halephant's per-connection pool state stays in sync with what
-/// PostgreSQL actually holds. Two trackers are kept in step here:
-///
-/// - `server.dirty_vars` — GUC variables the client has SET and that
-///   `reset_connection` must RESET on checkin.
-/// - `server.statements` — canonical names of prepared statements
-///   registered on this backend via `ensure_prepared`.
-///
-/// `stmt` is the caller's one-per-message classification, and callers
-/// only pass classifications of simple-protocol Query messages — a SET
-/// inside a Parse is not tracked because it hasn't been executed yet.
-fn track_set_reset(stmt: &sql::Statement, server: &mut ServerConn) {
-    // SET LOCAL falls into the wildcard arm below: its effect is
-    // transaction-scoped and unwound automatically on COMMIT/ROLLBACK,
-    // so there's nothing to track in dirty_vars.
-    match stmt {
-        sql::Statement::Set {
-            scope: sql::SetScope::Session,
-            parameter,
-            ..
-        } => {
-            server.dirty_vars.insert(parameter.clone());
-        }
-        sql::Statement::Reset {
-            target: sql::ResetTarget::All,
-        } => {
-            server.dirty_vars.clear();
-        }
-        sql::Statement::Reset {
-            target: sql::ResetTarget::Parameter(name),
-        } => {
-            server.dirty_vars.remove(name);
-        }
-        sql::Statement::Discard {
-            target: sql::DiscardTarget::All,
-        } => {
-            server.statements.discard_all();
-            server.dirty_vars.clear();
-        }
-        _ => {}
+/// Forgets the prepared statements of the backend that a `DISCARD ALL` ends.
+fn track_discard_all(stmt: &sql::Statement, server: &mut ServerConn) {
+    if let sql::Statement::Discard {
+        target: sql::DiscardTarget::All,
+    } = stmt
+    {
+        server.statements.discard_all();
     }
 }
 
 /// Why we returned from the active forwarding state.
 enum Release {
-    /// Server sent ReadyForQuery(Idle) — transaction complete, connection can
-    /// be returned to the pool. The client remains connected and may start
-    /// another transaction.
+    /// Server sent ReadyForQuery(Idle) — transaction complete. The client
+    /// remains connected and may start another transaction.
     Idle,
     /// Client sent Terminate or disconnected.
     ClientDone,
@@ -218,19 +183,6 @@ async fn forward_loop(
                 client_guard.set_state(ClientState::InTransaction);
                 tracing::Span::current().record("server.address", guard.node());
 
-                // Reset this connection's injected-response FIFOs only. A
-                // client that disconnected mid extended-protocol batch can
-                // leave a ParseComplete/CloseComplete disposition whose reply
-                // the backend skipped and will never send; clearing here
-                // keeps it from misaligning this transaction's filter.
-                //
-                // This is NOT where stale prepared-cache entries are handled:
-                // a rejected `Parse` rolls back its optimistic insert at the
-                // `ErrorResponse` arm below (before checkin), so it never
-                // reaches a later checkout. `reset_pending` is FIFO alignment
-                // only, not a catch-all for error-induced staleness.
-                guard.conn().statements.reset_pending();
-
                 // In pin mode, check if the first message is LISTEN — pin immediately.
                 let mut pinned = false;
                 if matches!(first_stmt, sql::Statement::Listen { .. }) {
@@ -242,7 +194,7 @@ async fn forward_loop(
 
                 let mut tracker = o11y::spans::StatementTracker::new(query_text);
 
-                // Track SET/RESET and rewrite/send the first message.
+                // Track DISCARD ALL and rewrite/send the first message.
                 // A first message that is itself a `Sync` ends its
                 // (empty) batch immediately, so the inner loop must wait
                 // for that `Sync`'s `ReadyForQuery` before reading any
@@ -251,11 +203,9 @@ async fn forward_loop(
                 tracker.on_client_msg(&first_msg, |name| {
                     resolve_stmt_query(name, client_prepared, pools)
                 });
-                // Only a simple-protocol Query executes immediately — a
-                // SET carried in a Parse hasn't run yet — so only Query
-                // classifications feed the SET tracker.
+                // Only a simple-protocol Query executes immediately.
                 if matches!(first_msg, proto::frontend::FrontendMessage::Query(_)) {
-                    track_set_reset(&first_stmt, guard.conn());
+                    track_discard_all(&first_stmt, guard.conn());
                 }
                 // Derive the batch boundary from what actually reaches the
                 // backend, not the raw message: if `rewrite_outbound`
@@ -268,12 +218,12 @@ async fn forward_loop(
                         .await?
                 {
                     first_ends_batch = matches!(first_msg, proto::frontend::FrontendMessage::Sync);
-                    guard.conn().framed.send(first_msg).await?;
+                    guard.conn().send(first_msg).await?;
                 }
                 debug!("transaction started");
 
                 // Forward until the transaction completes (ReadyForQuery Idle).
-                let result = forward_until_idle(
+                forward_until_idle(
                     client,
                     guard.conn(),
                     notifications,
@@ -285,27 +235,12 @@ async fn forward_loop(
                     &mut tracker,
                     first_ends_batch,
                 )
-                .await;
-
-                match result {
-                    Ok(Release::Idle) => {
-                        debug!("transaction complete, connection returned to pool");
-                        guard.checkin();
-                        Ok(Release::Idle)
-                    }
-                    Ok(Release::ClientDone) => {
-                        guard.checkin();
-                        Ok(Release::ClientDone)
-                    }
-                    Err(e) => Err(e),
-                }
+                .await
             }
             .await;
 
             // Back to Idle regardless of result — InTransaction is only
-            // set while we're actively holding a backend. On error the
-            // checkin happened inside the inner result; on success the
-            // explicit checkin above already ran.
+            // set while we're actively holding a backend.
             client_guard.set_state(ClientState::Idle);
 
             let span = tracing::Span::current();
@@ -324,7 +259,7 @@ async fn forward_loop(
         .await;
 
         match release {
-            Ok(Release::Idle) => {}
+            Ok(Release::Idle) => debug!("transaction complete"),
             Ok(Release::ClientDone) => return Ok(()),
             Err(e) => return Err(e),
         }
@@ -373,6 +308,7 @@ async fn forward_until_idle(
     //   in-transaction. The server's eventual `ReadyForQuery` replaces
     //   the default with the real status, including `Failed`.
     let mut last_rfq: Option<proto::types::TransactionStatus> = None;
+    let params_at_start = Arc::clone(&server.params);
 
     loop {
         tokio::select! {
@@ -386,10 +322,10 @@ async fn forward_until_idle(
                     // pinning, and tracking decision on this message reads
                     // this single classification.
                     let stmt = classify(&msg);
-                    // Interceptors and the SET tracker act only on
-                    // simple-protocol Query statements: a Parse-carried
-                    // statement is being prepared, not executed, so it must
-                    // reach the backend verbatim.
+                    // Interceptors act only on simple-protocol Query
+                    // statements: a Parse-carried statement is being
+                    // prepared, not executed, so it must reach the backend
+                    // verbatim.
                     let simple_query = matches!(msg, proto::frontend::FrontendMessage::Query(_));
 
                     // Multiplex: intercept LISTEN/UNLISTEN even mid-transaction.
@@ -451,10 +387,10 @@ async fn forward_until_idle(
                     // Record statement span before rewriting.
                     tracker.on_client_msg(&msg, |name| resolve_stmt_query(name, client_prepared, pools));
 
-                    // Track SET/RESET (simple protocol only — a Parse-carried
-                    // SET hasn't executed) and rewrite prepared statement names.
+                    // Track DISCARD ALL (simple protocol only — a Parse-carried
+                    // statement hasn't executed) and rewrite prepared statement names.
                     if simple_query {
-                        track_set_reset(&stmt, server);
+                        track_discard_all(&stmt, server);
                     }
                     if let Some(msg) = rewrite_outbound(msg, client_prepared, server, pools, client).await? {
                         // A `Sync` ends the current extended-protocol batch.
@@ -472,20 +408,33 @@ async fn forward_until_idle(
                             awaiting_ready = true;
                         }
                         trace!(?msg, "client -> server");
-                        server.framed.send(msg).await?;
+                        server.send(msg).await?;
                     }
                 }
                 None => return Ok(Release::ClientDone),
             },
-            msg = server.framed.next() => match msg.transpose()? {
+            msg = server.next() => match msg? {
                 Some(proto::backend::BackendMessage::ReadyForQuery(status)) => {
                     // The batch's boundary arrived — resume reading the client.
                     awaiting_ready = false;
                     last_rfq = Some(status);
-                    server.last_tx_status = status;
                     tracker.drain();
+                    let ends = status == proto::types::TransactionStatus::Idle && !*pinned;
+                    if ends {
+                        // The reset takes back what the client set, and its reports stay inside.
+                        for (name, value) in params_at_start.iter() {
+                            if server.params.get(name) != Some(value) {
+                                client
+                                    .feed(proto::backend::BackendMessage::ParameterStatus {
+                                        name: name.clone(),
+                                        value: value.clone(),
+                                    })
+                                    .await?;
+                            }
+                        }
+                    }
                     client.send(proto::backend::BackendMessage::ReadyForQuery(status)).await?;
-                    if status == proto::types::TransactionStatus::Idle && !*pinned {
+                    if ends {
                         return Ok(Release::Idle);
                     }
                 }

@@ -3,15 +3,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tracing::warn;
 
+use crate::connections::reset::reset;
 use crate::connections::server::ServerConn;
 use crate::errors::ResolveError;
 
 // ---------------------------------------------------------------------------
-// ConnId — unique identifier for a physical connection
+// ConnId — unique identifier for one loan of a connection
 // ---------------------------------------------------------------------------
 
+/// Names one loan of a connection. The next loan of the same connection can begin before the last
+/// one has ended its bookkeeping, so the two never share an id.
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub struct ConnId(u64);
 
@@ -123,8 +128,15 @@ pub(in crate::pool) struct Waiter {
 // ---------------------------------------------------------------------------
 
 pub(in crate::pool) enum CandidateResult {
-    GotIdle { key: PoolKey, conn: Box<IdleConn> },
-    Claimed { key: PoolKey, id: ConnId },
+    GotIdle {
+        key: PoolKey,
+        id: ConnId,
+        conn: Box<ServerConn>,
+    },
+    Claimed {
+        key: PoolKey,
+        id: ConnId,
+    },
     AllFull,
 }
 
@@ -168,14 +180,14 @@ impl Pool {
         self.active.len() + self.idle.len() + self.resetting.len()
     }
 
-    /// Pop the first usable idle connection, discarding expired ones.
+    /// Pop the first usable idle connection, closing the others ahead of it.
     pub(in crate::pool) fn pop_idle(
         &mut self,
         idle_timeout: Duration,
         max_lifetime: Duration,
     ) -> Option<IdleConn> {
         while let Some(idle) = self.idle.pop_front() {
-            if !idle.is_expired(idle_timeout, max_lifetime) {
+            if !idle.is_expired(idle_timeout, max_lifetime) && idle.conn.is_silent() {
                 return Some(idle);
             }
         }
@@ -184,7 +196,6 @@ impl Pool {
 }
 
 pub(in crate::pool) struct IdleConn {
-    pub(in crate::pool) id: ConnId,
     pub(in crate::pool) conn: ServerConn,
     pub(in crate::pool) idle_since: Instant,
 }
@@ -203,6 +214,8 @@ impl IdleConn {
 // Guards
 // ---------------------------------------------------------------------------
 
+/// A server connection on loan to a client. Its drop returns a connection at rest and closes every
+/// other one.
 pub struct ConnGuard {
     pub(in crate::pool) pools: Arc<super::PoolManager>,
     pub(in crate::pool) key: PoolKey,
@@ -212,67 +225,69 @@ pub struct ConnGuard {
 
 impl ConnGuard {
     pub fn conn(&mut self) -> &mut ServerConn {
-        self.conn.as_mut().expect("connection already consumed")
+        self.conn
+            .as_mut()
+            .expect("only the drop takes the connection")
     }
 
     pub fn node(&self) -> &str {
         &self.key.node
     }
-
-    pub fn checkin(mut self) {
-        if let Some(conn) = self.conn.take() {
-            {
-                let mut inner = self.pools.inner.lock();
-                if let Some(pool) = inner.pools.get_mut(&self.key) {
-                    pool.active.remove(&self.id);
-                    pool.resetting.insert(self.id);
-                }
-            }
-            let pools = Arc::clone(&self.pools);
-            let key = self.key.clone();
-            let id = self.id;
-            tokio::spawn(async move {
-                let guard = ResetGuard {
-                    pools: Arc::clone(&pools),
-                    key: key.clone(),
-                    id,
-                    done: false,
-                };
-                pools.reset_and_return(key, id, conn).await;
-                guard.disarm();
-            });
-        }
-    }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        if self.conn.take().is_some() {
-            self.pools.discard_internal(&self.key, self.id);
+        let at_rest = self.conn.take().filter(ServerConn::at_rest);
+        let claim = Claim {
+            pools: Arc::clone(&self.pools),
+            key: self.key.clone(),
+            id: self.id,
+        };
+        if let Some(conn) = at_rest
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn(claim.reset_and_return(conn));
         }
     }
 }
 
-struct ResetGuard {
+/// The capacity of a connection that left its client. Its drop frees the capacity for a waiter.
+struct Claim {
     pools: Arc<super::PoolManager>,
     key: PoolKey,
     id: ConnId,
-    done: bool,
 }
 
-impl ResetGuard {
-    fn disarm(mut self) {
-        self.done = true;
+impl Claim {
+    /// Hands the connection to the idle queue after its reset. A failed reset closes it.
+    async fn reset_and_return(self, mut conn: ServerConn) {
+        if let Some(pool) = self.pools.inner.lock().pools.get_mut(&self.key) {
+            pool.active.remove(&self.id);
+            pool.resetting.insert(self.id);
+        }
+        match reset(&mut conn).await {
+            Ok(()) => {
+                if let Some(pool) = self.pools.inner.lock().pools.get_mut(&self.key) {
+                    pool.resetting.remove(&self.id);
+                    pool.idle.push_back(IdleConn {
+                        conn,
+                        idle_since: Instant::now(),
+                    });
+                }
+            }
+            Err(e) => warn!(
+                node = self.key.node,
+                database = self.key.database,
+                user = self.key.user,
+                %e,
+                "reset failed, closing the connection"
+            ),
+        }
     }
 }
 
-impl Drop for ResetGuard {
+impl Drop for Claim {
     fn drop(&mut self) {
-        if !self.done {
-            let mut inner = self.pools.inner.lock();
-            if let Some(pool) = inner.pools.get_mut(&self.key) {
-                pool.resetting.remove(&self.id);
-            }
-        }
+        self.pools.release(&self.key, self.id);
     }
 }

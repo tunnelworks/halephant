@@ -9,4 +9,4 @@
 pub mod options;
 pub mod reset;
 pub mod server;
-pub mod sock;
+mod sock;

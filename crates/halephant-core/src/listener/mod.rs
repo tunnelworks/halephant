@@ -9,17 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
-use tokio_util::codec::Framed;
 use tracing::{debug, trace, warn};
 
 use crate::auth::pgpass::Pgpass;
 use crate::config::cluster::pool::user::UserParameters;
+use crate::connections::server::{ServerConn, connect_server};
 use crate::proto::backend::BackendMessage;
-use crate::proto::codec::BackendCodec;
 use crate::proto::frontend::FrontendMessage;
 
 use crate::topology::TopologyManager;
@@ -358,7 +355,7 @@ async fn run_listener(
 ) -> anyhow::Result<()> {
     // `max_prepared = 0` because the listener never issues prepared
     // statements — only LISTEN/UNLISTEN/Query.
-    let server = crate::connections::server::connect_server(
+    let mut conn = connect_server(
         upstream_addr,
         upstream_database,
         upstream_user,
@@ -368,7 +365,6 @@ async fn run_listener(
         connect_timeout,
     )
     .await?;
-    let mut conn = server.framed;
 
     debug!(
         database = upstream_database,
@@ -426,7 +422,7 @@ async fn run_listener(
                 }
                 None => return Ok(()), // all handles dropped
             },
-            msg = conn.next() => match msg.transpose()? {
+            msg = conn.next() => match msg? {
                 Some(BackendMessage::NotificationResponse(n)) => {
                     let _ = pool.tx.send(Notification {
                         process_id: n.process_id,
@@ -444,11 +440,11 @@ async fn run_listener(
 /// Drain the server response after a LISTEN/UNLISTEN command, forwarding any
 /// notifications that arrive between CommandComplete and ReadyForQuery.
 async fn drain_response(
-    conn: &mut Framed<TcpStream, BackendCodec>,
+    conn: &mut ServerConn,
     tx: &broadcast::Sender<Notification>,
 ) -> anyhow::Result<()> {
     loop {
-        match conn.next().await.transpose()? {
+        match conn.next().await? {
             Some(BackendMessage::ReadyForQuery(_)) => return Ok(()),
             Some(BackendMessage::NotificationResponse(n)) => {
                 let _ = tx.send(Notification {

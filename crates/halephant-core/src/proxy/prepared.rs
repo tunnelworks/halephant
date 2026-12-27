@@ -261,7 +261,6 @@ async fn ensure_prepared(
             send_eviction(eviction, server).await?;
             parse.name = canon.to_owned();
             server
-                .framed
                 .send(proto::frontend::FrontendMessage::Parse(parse))
                 .await?;
             Ok(())
@@ -277,7 +276,6 @@ async fn ensure_prepared(
 async fn send_eviction(eviction: Option<String>, server: &mut ServerConn) -> anyhow::Result<()> {
     if let Some(evicted) = eviction {
         server
-            .framed
             .send(proto::frontend::FrontendMessage::Close(
                 proto::frontend::Close {
                     kind: proto::frontend::TargetKind::Statement,
