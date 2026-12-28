@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.0
+
+- Halephant passes each message on as its sender wrote it. Queries, parameters, results, and errors in an encoding such
+  as `LATIN1` reach the other side unchanged. A text that is not valid UTF-8 used to end the connection.
+- A message of a type that halephant does not know passes in both directions, and PostgreSQL answers it. It used to end
+  the connection.
+- PostgreSQL checks the parameters and the types of a statement, so a malformed message gets the error of PostgreSQL,
+  and the session goes on. Halephant used to end the connection.
+- Two prepared statements with the same bytes stay apart when their clients use a different `client_encoding`. The second
+  one used to get the text of the first.
+- In the listen mode `multiplex`, a `LISTEN` whose channel name is not valid UTF-8 draws an error.
+- A statement takes up to 65,535 parameters, as on a direct connection. The limit used to be 32,767.
+- Halephant applies the message limits of PostgreSQL: 10,000 bytes for a startup packet, 65,535 bytes during the login,
+  and 1 GiB after it. A longer message ends the connection before its content arrives. Halephant used to collect up to
+  4 GiB, also from a client without a login.
+- An error that halephant raises itself carries the field `V`, which holds the severity in English for every locale.
+- A log line about an unexpected message names its type and not its content. The key of a cancel request no longer
+  appears in the log at the level `trace`.
+- A client that connects while halephant shuts down gets "connection refused". It used to wait without an answer until
+  the process ended.
+- The log lines about accepted and closed clients have the target `halephant_core::serve` instead of `halephant`.
+
 ## 0.10.0
 
 - A node keeps its role until its third failed probe in a row, and a single successful probe restores it. While a

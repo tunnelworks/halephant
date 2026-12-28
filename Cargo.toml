@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/halephant", "crates/halephant-core"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/tunnelworks/halephant"
@@ -83,7 +83,7 @@ tracing-opentelemetry = "0.32"
 postgres-protocol = "0.6.13"
 
 # Internal crates
-halephant-core = { version = "0.10.0", path = "crates/halephant-core" }
+halephant-core = { version = "0.11.0", path = "crates/halephant-core" }
 
 
 [workspace.lints.rust]
