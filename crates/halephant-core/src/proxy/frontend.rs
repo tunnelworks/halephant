@@ -20,8 +20,8 @@ use crate::config::Config;
 use crate::config::cluster::pool::{ListenMode, PoolMode};
 use crate::listener::ListenerManager;
 use crate::pool::{PoolManager, Routing};
-use crate::proto::codec::{BackendCodec, FrontendCodec};
-use crate::proto::frontend::FrontendMessage;
+use crate::proto::frame::{Codec, Frame};
+use crate::proto::frontend::{self, Startup};
 use crate::proxy;
 
 /// Accept a client connection, run the PostgreSQL startup handshake,
@@ -94,33 +94,27 @@ async fn forward_inner(
     auth: &Authenticator,
     client_guard: &clients::ClientGuard,
 ) -> anyhow::Result<()> {
-    let mut client = Framed::new(client_stream, FrontendCodec::new());
+    let mut client = Framed::new(client_stream, Codec::STARTUP);
 
     // Phase 1: SSL/GSS negotiation -> read StartupMessage.
     let startup = loop {
-        match client.next().await.transpose()? {
-            Some(FrontendMessage::SslRequest) => {
-                trace!("responding N to SSLRequest");
+        let Some(packet) = client.next().await.transpose()? else {
+            return Ok(());
+        };
+        match frontend::code(&packet)? {
+            frontend::SSL_REQUEST | frontend::GSSENC_REQUEST => {
+                trace!("responding N to a request for encryption");
                 client.get_mut().write_all(b"N").await?;
             }
-            Some(FrontendMessage::GssEncRequest) => {
-                trace!("responding N to GssEncRequest");
-                client.get_mut().write_all(b"N").await?;
-            }
-            Some(FrontendMessage::CancelRequest {
-                process_id,
-                secret_key,
-            }) => {
-                return forward_cancel(config, process_id, secret_key).await;
-            }
-            Some(FrontendMessage::Startup(s)) => break s,
-            Some(other) => anyhow::bail!("unexpected message during startup: {other:?}"),
-            None => return Ok(()),
+            frontend::CANCEL_REQUEST => return forward_cancel(config, packet).await,
+            frontend::PROTOCOL_3_0 => break Startup::read(&packet)?,
+            code => anyhow::bail!("unexpected code {code} in a startup packet"),
         }
     };
+    *client.codec_mut() = Codec::LOGIN;
 
-    let database = startup_param(&startup.parameters, "database");
-    let user = startup_param(&startup.parameters, "user");
+    let database = startup_param(&startup, "database");
+    let user = startup_param(&startup, "user");
 
     // Log client-supplied startup parameters that halephant does not
     // forward. In transaction mode, server connections are shared so
@@ -129,7 +123,13 @@ async fn forward_inner(
     // must be configured in the TOML per-user instead.
     for (key, value) in &startup.parameters {
         if key != "database" && key != "user" {
-            trace!(%database, %user, param = %key, %value, "ignoring client startup parameter");
+            trace!(
+                %database,
+                %user,
+                param = %String::from_utf8_lossy(key),
+                value = %String::from_utf8_lossy(value),
+                "ignoring client startup parameter"
+            );
         }
     }
 
@@ -216,6 +216,7 @@ async fn forward_inner(
     // ready. Phase 2 will flip to `InTransaction` / `Waiting` during
     // forward and checkout respectively.
     client_guard.set_state(ClientState::Idle);
+    *client.codec_mut() = Codec::REGULAR;
 
     // Phase 4: Set up multiplexed LISTEN if configured.
     let listen_mode = config
@@ -280,8 +281,8 @@ async fn forward_inner(
 }
 
 /// Forward a cancel request to every node in every configured cluster.
-/// Only the server that owns the `(pid, secret_key)` pair will act on
-/// it; everything else discards.
+/// Only the server that owns the key of the request acts on it;
+/// everything else discards.
 ///
 /// Fans every delivery out in parallel and caps each individual
 /// connect at 500 ms. Cancels are time-sensitive — without the
@@ -289,27 +290,23 @@ async fn forward_inner(
 /// (75–127 s on Linux); without the parallelism, N down nodes stack
 /// those delays sequentially and push the cancel past the point a
 /// user would notice.
-async fn forward_cancel(config: &Config, process_id: i32, secret_key: i32) -> anyhow::Result<()> {
+async fn forward_cancel(config: &Config, request: Frame) -> anyhow::Result<()> {
     const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-    trace!(process_id, secret_key, "forwarding cancel request");
+    trace!("forwarding cancel request");
     let mut tasks = tokio::task::JoinSet::new();
     for cluster in config.cluster.values() {
         for addr in &cluster.nodes {
             let addr = addr.clone();
+            let request = request.clone();
             tasks.spawn(async move {
                 let Ok(Ok(upstream)) =
                     tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr.as_str())).await
                 else {
                     return;
                 };
-                let mut server = Framed::new(upstream, BackendCodec::new());
-                let _ = server
-                    .send(FrontendMessage::CancelRequest {
-                        process_id,
-                        secret_key,
-                    })
-                    .await;
+                let mut server = Framed::new(upstream, Codec::STARTUP);
+                let _ = server.send(request).await;
             });
         }
     }
@@ -321,9 +318,10 @@ async fn forward_cancel(config: &Config, process_id: i32, secret_key: i32) -> an
     Ok(())
 }
 
-fn startup_param(params: &[(String, String)], key: &str) -> String {
-    params
+fn startup_param(startup: &Startup, key: &str) -> String {
+    startup
+        .parameters
         .iter()
         .find(|(k, _)| k == key)
-        .map_or_default(|(_, v)| v.clone())
+        .map_or_default(|(_, v)| String::from_utf8_lossy(v).into_owned())
 }

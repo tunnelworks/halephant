@@ -1,352 +1,175 @@
-use bytes::{BufMut, BytesMut};
+//! The messages of a client: readers for what halephant acts on, and builders for what it sends itself.
 
-use crate::errors;
-use crate::proto::coding;
-use crate::proto::cursor::{self, Cursor};
-use crate::proto::types;
+use std::mem;
 
-// ---------------------------------------------------------------------------
-// Message types
-// ---------------------------------------------------------------------------
+use bytes::{Buf, Bytes};
 
-/// A message sent by a PostgreSQL frontend (client → server).
-#[derive(Debug, Clone, PartialEq)]
-pub enum FrontendMessage {
-    // -- Initial messages (no type byte on the wire) --
-    Startup(Startup),
-    SslRequest,
-    GssEncRequest,
-    CancelRequest { process_id: i32, secret_key: i32 },
+use super::frame::{Frame, take_text};
+use crate::errors::ProtocolError;
 
-    // -- Regular messages --
-    Bind(Bind),
-    Close(Close),
-    CopyData(Vec<u8>),
-    CopyDone,
-    CopyFail(String),
-    Describe(Describe),
-    Execute(Execute),
-    Flush,
-    FunctionCall(Vec<u8>),
-    Parse(Parse),
-    PasswordMessage(Vec<u8>),
-    Query(String),
-    Sync,
-    Terminate,
+pub const BIND: u8 = b'B';
+pub const CLOSE: u8 = b'C';
+pub const DESCRIBE: u8 = b'D';
+pub const EXECUTE: u8 = b'E';
+pub const PARSE: u8 = b'P';
+pub const PASSWORD: u8 = b'p';
+pub const QUERY: u8 = b'Q';
+pub const SYNC: u8 = b'S';
+pub const TERMINATE: u8 = b'X';
+
+// The codes that a packet without a type byte starts with.
+pub const PROTOCOL_3_0: u32 = 3 << 16;
+pub const CANCEL_REQUEST: u32 = 80_877_102;
+pub const SSL_REQUEST: u32 = 80_877_103;
+pub const GSSENC_REQUEST: u32 = 80_877_104;
+
+// The kinds of a `Target`.
+pub const PORTAL: u8 = b'P';
+pub const STATEMENT: u8 = b'S';
+
+/// The code of a packet without a type byte.
+pub fn code(packet: &Frame) -> Result<u32, ProtocolError> {
+    packet.read(|rest| {
+        let code = rest.try_get_u32().ok()?;
+        rest.clear();
+        Some(code)
+    })
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct Startup {
-    pub version: ProtocolVersion,
-    pub parameters: Vec<(String, String)>,
+    pub parameters: Vec<(Bytes, Bytes)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProtocolVersion {
-    pub major: i16,
-    pub minor: i16,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Parse {
-    pub name: String,
-    pub query: String,
-    pub param_types: Vec<types::Oid>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Bind {
-    pub portal: String,
-    pub statement: String,
-    pub param_formats: Vec<types::FormatCode>,
-    pub params: Vec<Option<Vec<u8>>>,
-    pub result_formats: Vec<types::FormatCode>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Describe {
-    pub kind: TargetKind,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Execute {
-    pub portal: String,
-    pub max_rows: i32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Close {
-    pub kind: TargetKind,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetKind {
-    Statement,
-    Portal,
-}
-
-// ---------------------------------------------------------------------------
-// Well-known codes for initial messages
-// ---------------------------------------------------------------------------
-
-const PROTOCOL_V3: i32 = 196_608; // 3 << 16
-const SSL_REQUEST_CODE: i32 = 80_877_103;
-const CANCEL_REQUEST_CODE: i32 = 80_877_102;
-const GSS_ENC_REQUEST_CODE: i32 = 80_877_104;
-
-// ---------------------------------------------------------------------------
-// Decoding
-// ---------------------------------------------------------------------------
-
-fn decode_target_kind(cur: &mut Cursor<'_>) -> Result<TargetKind, errors::ProtocolError> {
-    let start = cur.position();
-    match cur.read_u8()? {
-        b'S' => Ok(TargetKind::Statement),
-        b'P' => Ok(TargetKind::Portal),
-        b => Err(errors::ProtocolError::InvalidValue {
-            position: start,
-            message: format!("expected 'S' or 'P' for target kind, got {b:#04x}"),
-        }),
-    }
-}
-
-fn decode_startup_body(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    let mut parameters = Vec::new();
-    loop {
-        let key = cur.read_cstring()?;
-        if key.is_empty() {
-            break;
-        }
-        let value = cur.read_cstring()?;
-        parameters.push((key, value));
-    }
-    Ok(FrontendMessage::Startup(Startup {
-        version: ProtocolVersion { major: 3, minor: 0 },
-        parameters,
-    }))
-}
-
-fn decode_query(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    Ok(FrontendMessage::Query(cur.read_cstring()?))
-}
-
-fn decode_parse(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    let name = cur.read_cstring()?;
-    let query = cur.read_cstring()?;
-    let param_types = cur.read_count_prefixed(|cur| Ok(cur.read_i32()? as u32))?;
-    Ok(FrontendMessage::Parse(Parse {
-        name,
-        query,
-        param_types,
-    }))
-}
-
-fn decode_bind(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    let portal = cur.read_cstring()?;
-    let statement = cur.read_cstring()?;
-    let param_formats = cur.read_count_prefixed(Cursor::read_format_code)?;
-    let params = cur.read_count_prefixed(Cursor::read_nullable_bytes)?;
-    let result_formats = cur.read_count_prefixed(Cursor::read_format_code)?;
-    Ok(FrontendMessage::Bind(Bind {
-        portal,
-        statement,
-        param_formats,
-        params,
-        result_formats,
-    }))
-}
-
-fn decode_describe(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    let kind = decode_target_kind(cur)?;
-    let name = cur.read_cstring()?;
-    Ok(FrontendMessage::Describe(Describe { kind, name }))
-}
-
-fn decode_execute(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    let portal = cur.read_cstring()?;
-    let max_rows = cur.read_i32()?;
-    Ok(FrontendMessage::Execute(Execute { portal, max_rows }))
-}
-
-fn decode_close(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    let kind = decode_target_kind(cur)?;
-    let name = cur.read_cstring()?;
-    Ok(FrontendMessage::Close(Close { kind, name }))
-}
-
-fn decode_copy_fail(cur: &mut Cursor<'_>) -> Result<FrontendMessage, errors::ProtocolError> {
-    Ok(FrontendMessage::CopyFail(cur.read_cstring()?))
-}
-
-// ---------------------------------------------------------------------------
-// Public parse API
-// ---------------------------------------------------------------------------
-
-impl FrontendMessage {
-    /// Parse an initial message (startup / SSL / cancel / GSS-enc).
-    ///
-    /// The input is the *complete* message including the leading 4-byte length.
-    pub fn parse_initial(input: &[u8]) -> Result<Self, errors::ProtocolError> {
-        cursor::run(input, |cur| {
-            // The length field already framed this message in the
-            // codec; its value is not re-validated here.
-            let _length = cur.read_i32()?;
-            let code = cur.read_i32()?;
-            match code {
-                PROTOCOL_V3 => decode_startup_body(cur),
-                SSL_REQUEST_CODE => Ok(FrontendMessage::SslRequest),
-                CANCEL_REQUEST_CODE => {
-                    let process_id = cur.read_i32()?;
-                    let secret_key = cur.read_i32()?;
-                    Ok(FrontendMessage::CancelRequest {
-                        process_id,
-                        secret_key,
-                    })
+impl Startup {
+    pub fn read(packet: &Frame) -> Result<Self, ProtocolError> {
+        packet.read(|rest| {
+            rest.try_get_u32().ok()?;
+            let mut parameters = Vec::new();
+            loop {
+                let name = take_text(rest)?;
+                if name.is_empty() {
+                    return Some(Self { parameters });
                 }
-                GSS_ENC_REQUEST_CODE => Ok(FrontendMessage::GssEncRequest),
-                // The code field starts at byte 4, after the length.
-                _ => Err(errors::ProtocolError::InvalidValue {
-                    position: 4,
-                    message: format!("unknown initial message code: {code}"),
-                }),
+                parameters.push((name, take_text(rest)?));
             }
         })
     }
+}
 
-    /// Parse a regular (non-initial) message.
-    ///
-    /// `msg_type` is the leading type byte; `payload` is everything after the
-    /// 4-byte length field (i.e. the length-field's value minus 4).
-    pub fn parse(msg_type: u8, payload: &[u8]) -> Result<Self, errors::ProtocolError> {
-        match msg_type {
-            b'B' => cursor::run(payload, decode_bind),
-            b'C' => cursor::run(payload, decode_close),
-            b'c' => Ok(FrontendMessage::CopyDone),
-            b'd' => Ok(FrontendMessage::CopyData(payload.to_vec())),
-            b'D' => cursor::run(payload, decode_describe),
-            b'E' => cursor::run(payload, decode_execute),
-            b'f' => cursor::run(payload, decode_copy_fail),
-            b'F' => Ok(FrontendMessage::FunctionCall(payload.to_vec())),
-            b'H' => Ok(FrontendMessage::Flush),
-            b'P' => cursor::run(payload, decode_parse),
-            b'p' => Ok(FrontendMessage::PasswordMessage(payload.to_vec())),
-            b'Q' => cursor::run(payload, decode_query),
-            b'S' => Ok(FrontendMessage::Sync),
-            b'X' => Ok(FrontendMessage::Terminate),
-            _ => Err(errors::ProtocolError::UnknownMessageType(msg_type)),
-        }
+/// The text of a `Query`.
+pub fn text(query: &Frame) -> Result<Bytes, ProtocolError> {
+    query.read(take_text)
+}
+
+pub struct Parse {
+    pub name: Bytes,
+    pub query: Bytes,
+    /// The parameter types with their count, as the client sent them.
+    pub types: Bytes,
+}
+
+impl Parse {
+    pub fn read(frame: &Frame) -> Result<Self, ProtocolError> {
+        frame.read(|rest| {
+            Some(Self {
+                name: take_text(rest)?,
+                query: take_text(rest)?,
+                types: mem::take(rest),
+            })
+        })
     }
 }
 
-// ---------------------------------------------------------------------------
-// Encoding
-// ---------------------------------------------------------------------------
+pub struct Bind {
+    pub portal: Bytes,
+    pub statement: Bytes,
+    /// The parameters and the formats, as the client sent them.
+    pub rest: Bytes,
+}
 
-impl FrontendMessage {
-    /// Encode this message into `dst` in PostgreSQL wire format.
-    pub fn encode(&self, dst: &mut BytesMut) {
-        match self {
-            FrontendMessage::Startup(startup) => coding::encode_initial(dst, |dst| {
-                dst.put_i16(startup.version.major);
-                dst.put_i16(startup.version.minor);
-                for (key, value) in &startup.parameters {
-                    coding::encode_cstring(dst, key);
-                    coding::encode_cstring(dst, value);
-                }
-                dst.put_u8(0); // trailing null terminator
-            }),
-
-            FrontendMessage::SslRequest => coding::encode_initial(dst, |dst| {
-                dst.put_i32(SSL_REQUEST_CODE);
-            }),
-
-            FrontendMessage::GssEncRequest => coding::encode_initial(dst, |dst| {
-                dst.put_i32(GSS_ENC_REQUEST_CODE);
-            }),
-
-            FrontendMessage::CancelRequest {
-                process_id,
-                secret_key,
-            } => coding::encode_initial(dst, |dst| {
-                dst.put_i32(CANCEL_REQUEST_CODE);
-                dst.put_i32(*process_id);
-                dst.put_i32(*secret_key);
-            }),
-
-            FrontendMessage::Query(query) => coding::encode_message(dst, b'Q', |dst| {
-                coding::encode_cstring(dst, query);
-            }),
-
-            FrontendMessage::Parse(p) => coding::encode_message(dst, b'P', |dst| {
-                coding::encode_cstring(dst, &p.name);
-                coding::encode_cstring(dst, &p.query);
-                coding::encode_count_prefixed(dst, &p.param_types, |dst, oid| {
-                    dst.put_i32(*oid as i32);
-                });
-            }),
-
-            FrontendMessage::Bind(b) => coding::encode_message(dst, b'B', |dst| {
-                coding::encode_cstring(dst, &b.portal);
-                coding::encode_cstring(dst, &b.statement);
-                coding::encode_count_prefixed(dst, &b.param_formats, |dst, fc| {
-                    dst.put_i16(*fc as i16);
-                });
-                coding::encode_count_prefixed(dst, &b.params, |dst, param| match param {
-                    None => dst.put_i32(-1),
-                    Some(data) => {
-                        dst.put_i32(data.len() as i32);
-                        dst.extend_from_slice(data);
-                    }
-                });
-                coding::encode_count_prefixed(dst, &b.result_formats, |dst, fc| {
-                    dst.put_i16(*fc as i16);
-                });
-            }),
-
-            FrontendMessage::Describe(d) => coding::encode_message(dst, b'D', |dst| {
-                dst.put_u8(encode_target_kind(d.kind));
-                coding::encode_cstring(dst, &d.name);
-            }),
-
-            FrontendMessage::Execute(e) => coding::encode_message(dst, b'E', |dst| {
-                coding::encode_cstring(dst, &e.portal);
-                dst.put_i32(e.max_rows);
-            }),
-
-            FrontendMessage::Close(c) => coding::encode_message(dst, b'C', |dst| {
-                dst.put_u8(encode_target_kind(c.kind));
-                coding::encode_cstring(dst, &c.name);
-            }),
-
-            FrontendMessage::Sync => coding::encode_message(dst, b'S', |_| {}),
-            FrontendMessage::Flush => coding::encode_message(dst, b'H', |_| {}),
-            FrontendMessage::Terminate => coding::encode_message(dst, b'X', |_| {}),
-            FrontendMessage::CopyDone => coding::encode_message(dst, b'c', |_| {}),
-
-            FrontendMessage::CopyData(data) => coding::encode_message(dst, b'd', |dst| {
-                dst.extend_from_slice(data);
-            }),
-
-            FrontendMessage::CopyFail(msg) => coding::encode_message(dst, b'f', |dst| {
-                coding::encode_cstring(dst, msg);
-            }),
-
-            FrontendMessage::FunctionCall(data) => coding::encode_message(dst, b'F', |dst| {
-                dst.extend_from_slice(data);
-            }),
-
-            FrontendMessage::PasswordMessage(data) => coding::encode_message(dst, b'p', |dst| {
-                dst.extend_from_slice(data);
-            }),
-        }
+impl Bind {
+    pub fn read(frame: &Frame) -> Result<Self, ProtocolError> {
+        frame.read(|rest| {
+            Some(Self {
+                portal: take_text(rest)?,
+                statement: take_text(rest)?,
+                rest: mem::take(rest),
+            })
+        })
     }
 }
 
-fn encode_target_kind(kind: TargetKind) -> u8 {
-    match kind {
-        TargetKind::Statement => b'S',
-        TargetKind::Portal => b'P',
+/// The statement or the portal that a `Describe` or a `Close` names.
+pub struct Target {
+    pub kind: u8,
+    pub name: Bytes,
+}
+
+impl Target {
+    pub fn read(frame: &Frame) -> Result<Self, ProtocolError> {
+        frame.read(|rest| {
+            Some(Self {
+                kind: rest.try_get_u8().ok()?,
+                name: take_text(rest)?,
+            })
+        })
     }
+}
+
+/// The portal of an `Execute`.
+pub fn portal(execute: &Frame) -> Result<Bytes, ProtocolError> {
+    execute.read(|rest| {
+        let portal = take_text(rest)?;
+        rest.clear();
+        Some(portal)
+    })
+}
+
+pub fn startup(parameters: &[(&str, &str)]) -> Frame {
+    let parameters: String = parameters
+        .iter()
+        .flat_map(|&(name, value)| [name, "\0", value, "\0"])
+        .collect();
+    Frame::new(
+        0,
+        &[&PROTOCOL_3_0.to_be_bytes(), parameters.as_bytes(), b"\0"],
+    )
+}
+
+/// An answer to a request for a password.
+pub fn password(data: &[u8]) -> Frame {
+    Frame::new(PASSWORD, &[data])
+}
+
+pub fn query(text: &[u8]) -> Frame {
+    Frame::new(QUERY, &[text, b"\0"])
+}
+
+pub fn parse(name: &[u8], query: &[u8], types: &[u8]) -> Frame {
+    Frame::new(PARSE, &[name, b"\0", query, b"\0", types])
+}
+
+pub fn bind(portal: &[u8], statement: &[u8], rest: &[u8]) -> Frame {
+    Frame::new(BIND, &[portal, b"\0", statement, b"\0", rest])
+}
+
+pub fn describe(kind: u8, name: &[u8]) -> Frame {
+    Frame::new(DESCRIBE, &[&[kind], name, b"\0"])
+}
+
+/// Runs a portal to its end.
+pub fn execute(portal: &[u8]) -> Frame {
+    Frame::new(EXECUTE, &[portal, b"\0", &[0; 4]])
+}
+
+pub fn close(kind: u8, name: &[u8]) -> Frame {
+    Frame::new(CLOSE, &[&[kind], name, b"\0"])
+}
+
+pub fn sync() -> Frame {
+    Frame::new(SYNC, &[])
+}
+
+pub fn terminate() -> Frame {
+    Frame::new(TERMINATE, &[])
 }

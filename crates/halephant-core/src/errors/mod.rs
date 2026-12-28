@@ -13,11 +13,11 @@ pub enum ConfigError {
 /// Error type for wire protocol parsing.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("unknown message type: {0:#04x}")]
-    UnknownMessageType(u8),
+    #[error("invalid message length: {0}")]
+    Length(u32),
 
-    #[error("{message} (at byte {position})")]
-    InvalidValue { position: usize, message: String },
+    #[error("malformed message of type {0:?}")]
+    Malformed(char),
 
     #[error(transparent)]
     Io(#[from] std::io::Error),

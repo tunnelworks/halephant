@@ -30,29 +30,24 @@ use tokio_util::codec::Framed;
 use crate::connections::server::{ClientParse, Reprepare, ServerConn};
 use crate::pool::PoolManager;
 use crate::pool::prepared::StatementStore;
-use crate::proto;
-use crate::proto::frontend::Parse;
+use crate::proto::backend;
+use crate::proto::frame::{Codec, Frame};
+use crate::proto::frontend::{self, Bind, Parse, Target};
 
 // ---------------------------------------------------------------------------
 // Canonical name generation
 // ---------------------------------------------------------------------------
 
-/// Compute the canonical name for a query. Exposed for integration
-/// tests that need to predict canonical names.
-#[doc(hidden)]
-pub fn canonical_for_test(query: &str, param_types: &[u32]) -> String {
-    canonical_name(query, param_types)
-}
-
-/// Compute a canonical statement name from the query text and parameter types.
-/// Identical queries produce the same canonical name, enabling deduplication
-/// across clients.
-fn canonical_name(query: &str, param_types: &[u32]) -> String {
+/// Compute a canonical statement name from the query text, the encoding that
+/// gives its bytes a meaning, and the parameter types. Identical queries
+/// produce the same canonical name, enabling deduplication across clients.
+pub fn canonical_name(encoding: &[u8], query: &[u8], types: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(query.as_bytes());
-    for &oid in param_types {
-        hasher.update(oid.to_le_bytes());
-    }
+    hasher.update(encoding);
+    hasher.update(b"\0");
+    hasher.update(query);
+    hasher.update(b"\0");
+    hasher.update(types);
     let hash = hasher.finalize();
     format!(
         "_hp_{:016x}",
@@ -72,7 +67,7 @@ fn canonical_name(query: &str, param_types: &[u32]) -> String {
 #[derive(Default)]
 pub struct ClientPrepared {
     /// client statement name → canonical name (includes `""` for unnamed)
-    names: HashMap<String, String>,
+    names: HashMap<Vec<u8>, String>,
 }
 
 impl ClientPrepared {
@@ -85,18 +80,23 @@ impl ClientPrepared {
     /// entries are tracked the same way so `Bind("")` in a subsequent
     /// transaction resolves to the canonical name and gets re-prepared
     /// on a fresh server connection automatically.
-    pub fn register(&mut self, parse: &Parse, store: &mut StatementStore) -> String {
-        let canon = canonical_name(&parse.query, &parse.param_types);
-        match self.names.insert(parse.name.clone(), canon.clone()) {
+    pub fn register(
+        &mut self,
+        encoding: &[u8],
+        parse: &Parse,
+        store: &mut StatementStore,
+    ) -> String {
+        let canon = canonical_name(encoding, &parse.query, &parse.types);
+        match self.names.insert(parse.name.to_vec(), canon.clone()) {
             Some(ref old_canon) if old_canon == &canon => {
                 // Same canonical — no ref-count change needed.
             }
             Some(old_canon) => {
-                store.add_ref(canon.clone(), parse.clone());
+                store.add_ref(canon.clone(), parse);
                 store.release(&old_canon);
             }
             None => {
-                store.add_ref(canon.clone(), parse.clone());
+                store.add_ref(canon.clone(), parse);
             }
         }
         canon
@@ -105,12 +105,12 @@ impl ClientPrepared {
     /// Look up the canonical name for a client-side statement name.
     /// Returns `None` if the name isn't tracked (first use, or the
     /// client never sent a `Parse` for it).
-    pub fn resolve(&self, client_name: &str) -> Option<&str> {
+    pub fn resolve(&self, client_name: &[u8]) -> Option<&str> {
         self.names.get(client_name).map(String::as_str)
     }
 
     /// Remove a client-side name mapping (client sent Close for this statement).
-    pub fn remove(&mut self, client_name: &str, store: &mut StatementStore) {
+    pub fn remove(&mut self, client_name: &[u8], store: &mut StatementStore) {
         if let Some(canon) = self.names.remove(client_name) {
             store.release(&canon);
         }
@@ -152,17 +152,20 @@ impl Drop for PreparedGuard {
 /// Returns `Some(msg)` to forward to server, or `None` if the message was
 /// consumed (synthetic response already sent to client).
 pub(super) async fn rewrite_outbound(
-    msg: proto::frontend::FrontendMessage,
+    msg: Frame,
     client_prepared: &mut ClientPrepared,
     server: &mut ServerConn,
     pools: &Arc<PoolManager>,
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
-) -> anyhow::Result<Option<proto::frontend::FrontendMessage>> {
-    match msg {
-        proto::frontend::FrontendMessage::Parse(parse) => {
+    client: &mut Framed<TcpStream, Codec>,
+) -> anyhow::Result<Option<Frame>> {
+    match msg.tag {
+        frontend::PARSE => {
+            let parse = Parse::read(&msg)?;
+            let encoding = server.params.get(&b"client_encoding"[..]);
+            let encoding = encoding.map_or(&[][..], |report| &report.body);
             let canon = {
                 let mut store = pools.stmt_store.lock();
-                client_prepared.register(&parse, &mut store)
+                client_prepared.register(encoding, &parse, &mut store)
             };
 
             match server.statements.note_client_parse(&canon) {
@@ -173,9 +176,7 @@ pub(super) async fn rewrite_outbound(
                     // canonical name would draw "prepared statement already
                     // exists", so skip the backend round-trip and answer
                     // synthetically.
-                    client
-                        .send(proto::backend::BackendMessage::ParseComplete)
-                        .await?;
+                    client.send(backend::parse_complete()).await?;
                     Ok(None)
                 }
                 ClientParse::Forward { eviction } => {
@@ -184,42 +185,50 @@ pub(super) async fn rewrite_outbound(
                     // flows back in order — no synthetic reply, no
                     // out-of-band Sync. Evict first if the cache was full.
                     send_eviction(eviction, server).await?;
-                    let mut parse = parse;
-                    parse.name = canon;
-                    Ok(Some(proto::frontend::FrontendMessage::Parse(parse)))
+                    Ok(Some(frontend::parse(
+                        canon.as_bytes(),
+                        &parse.query,
+                        &parse.types,
+                    )))
                 }
             }
         }
 
-        proto::frontend::FrontendMessage::Bind(mut bind) => {
-            if let Some(canon) = client_prepared.resolve(&bind.statement) {
-                ensure_prepared(canon, server, pools).await?;
-                bind.statement = canon.to_owned();
-            }
-            Ok(Some(proto::frontend::FrontendMessage::Bind(bind)))
+        frontend::BIND => {
+            let bind = Bind::read(&msg)?;
+            let Some(canon) = client_prepared.resolve(&bind.statement) else {
+                return Ok(Some(msg));
+            };
+            ensure_prepared(canon, server, pools).await?;
+            Ok(Some(frontend::bind(
+                &bind.portal,
+                canon.as_bytes(),
+                &bind.rest,
+            )))
         }
 
-        proto::frontend::FrontendMessage::Describe(mut desc) => {
-            if desc.kind == proto::frontend::TargetKind::Statement
-                && let Some(canon) = client_prepared.resolve(&desc.name)
+        frontend::DESCRIBE => {
+            let target = Target::read(&msg)?;
+            if target.kind == frontend::STATEMENT
+                && let Some(canon) = client_prepared.resolve(&target.name)
             {
                 ensure_prepared(canon, server, pools).await?;
-                desc.name = canon.to_owned();
+                return Ok(Some(frontend::describe(target.kind, canon.as_bytes())));
             }
-            Ok(Some(proto::frontend::FrontendMessage::Describe(desc)))
+            Ok(Some(msg))
         }
 
-        proto::frontend::FrontendMessage::Close(close) => {
+        frontend::CLOSE => {
             // Statement closes are absorbed by `handle_close_intercept`
             // before reaching here, so this is a portal close. Forward it
             // and record that its `CloseComplete` belongs to the client —
             // this keeps the `CloseComplete` FIFO aligned with any
             // interleaved eviction closes.
             server.statements.note_portal_close();
-            Ok(Some(proto::frontend::FrontendMessage::Close(close)))
+            Ok(Some(msg))
         }
 
-        other => Ok(Some(other)),
+        _ => Ok(Some(msg)),
     }
 }
 
@@ -255,14 +264,11 @@ async fn ensure_prepared(
                 let store = pools.stmt_store.lock();
                 store.get(canon).cloned()
             };
-            let Some(mut parse) = stored_parse else {
+            let Some(parse) = stored_parse else {
                 anyhow::bail!("no stored Parse for canonical statement {canon}");
             };
             send_eviction(eviction, server).await?;
-            parse.name = canon.to_owned();
-            server
-                .send(proto::frontend::FrontendMessage::Parse(parse))
-                .await?;
+            server.send(parse).await?;
             Ok(())
         }
     }
@@ -276,12 +282,7 @@ async fn ensure_prepared(
 async fn send_eviction(eviction: Option<String>, server: &mut ServerConn) -> anyhow::Result<()> {
     if let Some(evicted) = eviction {
         server
-            .send(proto::frontend::FrontendMessage::Close(
-                proto::frontend::Close {
-                    kind: proto::frontend::TargetKind::Statement,
-                    name: evicted,
-                },
-            ))
+            .send(frontend::close(frontend::STATEMENT, evicted.as_bytes()))
             .await?;
     }
     Ok(())
@@ -295,25 +296,35 @@ async fn send_eviction(eviction: Option<String>, server: &mut ServerConn) -> any
 mod tests {
     use super::*;
 
+    const NO_TYPES: &[u8] = b"\0\0";
+
+    fn parse(name: &'static str, query: &'static str) -> Parse {
+        Parse {
+            name: name.into(),
+            query: query.into(),
+            types: NO_TYPES.into(),
+        }
+    }
+
     #[test]
     fn canonical_name_deterministic() {
-        let a = canonical_name("SELECT 1", &[]);
-        let b = canonical_name("SELECT 1", &[]);
+        let a = canonical_name(b"", b"SELECT 1", NO_TYPES);
+        let b = canonical_name(b"", b"SELECT 1", NO_TYPES);
         assert_eq!(a, b);
         assert!(a.starts_with("_hp_"));
     }
 
     #[test]
     fn canonical_name_differs_by_query() {
-        let a = canonical_name("SELECT 1", &[]);
-        let b = canonical_name("SELECT 2", &[]);
+        let a = canonical_name(b"", b"SELECT 1", NO_TYPES);
+        let b = canonical_name(b"", b"SELECT 2", NO_TYPES);
         assert_ne!(a, b);
     }
 
     #[test]
     fn canonical_name_differs_by_params() {
-        let a = canonical_name("SELECT $1", &[23]); // int4
-        let b = canonical_name("SELECT $1", &[25]); // text
+        let a = canonical_name(b"", b"SELECT $1", b"\0\x01\0\0\0\x17"); // int4
+        let b = canonical_name(b"", b"SELECT $1", b"\0\x01\0\0\0\x19"); // text
         assert_ne!(a, b);
     }
 
@@ -322,14 +333,10 @@ mod tests {
         let mut store = StatementStore::new();
         let mut client = ClientPrepared::new();
 
-        let parse = Parse {
-            name: "my_stmt".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse = parse("my_stmt", "SELECT 1");
 
-        let canon = client.register(&parse, &mut store);
-        assert_eq!(client.resolve("my_stmt"), Some(canon.as_str()));
+        let canon = client.register(b"", &parse, &mut store);
+        assert_eq!(client.resolve(b"my_stmt"), Some(canon.as_str()));
         assert!(store.get(&canon).is_some());
     }
 
@@ -338,14 +345,10 @@ mod tests {
         let mut store = StatementStore::new();
         let mut client = ClientPrepared::new();
 
-        let parse = Parse {
-            name: String::new(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse = parse("", "SELECT 1");
 
-        let canon = client.register(&parse, &mut store);
-        assert_eq!(client.resolve(""), Some(canon.as_str()));
+        let canon = client.register(b"", &parse, &mut store);
+        assert_eq!(client.resolve(b""), Some(canon.as_str()));
         assert!(store.get(&canon).is_some());
     }
 
@@ -354,23 +357,15 @@ mod tests {
         let mut store = StatementStore::new();
         let mut client = ClientPrepared::new();
 
-        let parse1 = Parse {
-            name: String::new(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
-        let parse2 = Parse {
-            name: String::new(),
-            query: "SELECT 2".into(),
-            param_types: vec![],
-        };
+        let parse1 = parse("", "SELECT 1");
+        let parse2 = parse("", "SELECT 2");
 
-        let canon1 = client.register(&parse1, &mut store);
-        let canon2 = client.register(&parse2, &mut store);
+        let canon1 = client.register(b"", &parse1, &mut store);
+        let canon2 = client.register(b"", &parse2, &mut store);
         assert_ne!(canon1, canon2);
 
         // The unnamed slot now points to the second query.
-        assert_eq!(client.resolve(""), Some(canon2.as_str()));
+        assert_eq!(client.resolve(b""), Some(canon2.as_str()));
         // First query's refcount dropped to zero — removed from store.
         assert!(store.get(&canon1).is_none());
         assert!(store.get(&canon2).is_some());
@@ -381,16 +376,12 @@ mod tests {
         let mut store = StatementStore::new();
         let mut client = ClientPrepared::new();
 
-        let parse = Parse {
-            name: String::new(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse = parse("", "SELECT 1");
 
-        let canon = client.register(&parse, &mut store);
+        let canon = client.register(b"", &parse, &mut store);
         // Re-register the exact same query — refcount must stay at 1.
-        client.register(&parse, &mut store);
-        client.register(&parse, &mut store);
+        client.register(b"", &parse, &mut store);
+        client.register(b"", &parse, &mut store);
 
         // release_all releases one ref — should reach zero.
         client.release_all(&mut store);
@@ -405,16 +396,12 @@ mod tests {
         let mut store = StatementStore::new();
         let mut client = ClientPrepared::new();
 
-        let parse = Parse {
-            name: "s1".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse = parse("s1", "SELECT 1");
 
-        client.register(&parse, &mut store);
-        assert!(client.resolve("s1").is_some());
-        client.remove("s1", &mut store);
-        assert!(client.resolve("s1").is_none());
+        client.register(b"", &parse, &mut store);
+        assert!(client.resolve(b"s1").is_some());
+        client.remove(b"s1", &mut store);
+        assert!(client.resolve(b"s1").is_none());
     }
 
     #[test]
@@ -423,19 +410,11 @@ mod tests {
         let mut client_a = ClientPrepared::new();
         let mut client_b = ClientPrepared::new();
 
-        let parse_a = Parse {
-            name: "s1".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
-        let parse_b = Parse {
-            name: "s1".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse_a = parse("s1", "SELECT 1");
+        let parse_b = parse("s1", "SELECT 1");
 
-        let canon_a = client_a.register(&parse_a, &mut store);
-        let canon_b = client_b.register(&parse_b, &mut store);
+        let canon_a = client_a.register(b"", &parse_a, &mut store);
+        let canon_b = client_b.register(b"", &parse_b, &mut store);
 
         // Same query text → same canonical name.
         assert_eq!(canon_a, canon_b);
@@ -447,19 +426,11 @@ mod tests {
         let mut client_a = ClientPrepared::new();
         let mut client_b = ClientPrepared::new();
 
-        let parse_a = Parse {
-            name: "s1".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
-        let parse_b = Parse {
-            name: "s1".into(),
-            query: "SELECT 2".into(),
-            param_types: vec![],
-        };
+        let parse_a = parse("s1", "SELECT 1");
+        let parse_b = parse("s1", "SELECT 2");
 
-        let canon_a = client_a.register(&parse_a, &mut store);
-        let canon_b = client_b.register(&parse_b, &mut store);
+        let canon_a = client_a.register(b"", &parse_a, &mut store);
+        let canon_b = client_b.register(b"", &parse_b, &mut store);
 
         // Same client name, different queries → different canonical names.
         assert_ne!(canon_a, canon_b);
@@ -471,14 +442,10 @@ mod tests {
         let mut client_a = ClientPrepared::new();
         let mut client_b = ClientPrepared::new();
 
-        let parse = Parse {
-            name: "s1".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse = parse("s1", "SELECT 1");
 
-        let canon = client_a.register(&parse, &mut store);
-        client_b.register(&parse, &mut store);
+        let canon = client_a.register(b"", &parse, &mut store);
+        client_b.register(b"", &parse, &mut store);
 
         // Both clients reference it — store has the entry.
         assert!(store.get(&canon).is_some());
@@ -497,16 +464,12 @@ mod tests {
         let mut store = StatementStore::new();
         let mut client = ClientPrepared::new();
 
-        let parse = Parse {
-            name: "s1".into(),
-            query: "SELECT 1".into(),
-            param_types: vec![],
-        };
+        let parse = parse("s1", "SELECT 1");
 
-        let canon = client.register(&parse, &mut store);
+        let canon = client.register(b"", &parse, &mut store);
         assert!(store.get(&canon).is_some());
 
-        client.remove("s1", &mut store);
+        client.remove(b"s1", &mut store);
         // Single reference removed — gone from store.
         assert!(store.get(&canon).is_none());
     }

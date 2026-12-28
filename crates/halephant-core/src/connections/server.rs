@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
@@ -23,10 +24,9 @@ use crate::auth;
 use crate::config::cluster::pool::user::UserParameters;
 use crate::errors::ProtocolError;
 use crate::o11y;
-use crate::proto::backend::BackendMessage;
-use crate::proto::codec::BackendCodec;
-use crate::proto::frontend::{FrontendMessage, ProtocolVersion, Startup};
-use crate::proto::types::TransactionStatus;
+use crate::proto::backend::{self, Authentication, Fields, Status};
+use crate::proto::frame::{Codec, Frame};
+use crate::proto::frontend;
 
 use super::options::escape;
 use super::sock;
@@ -38,11 +38,12 @@ use super::sock;
 /// A server connection that has completed the PostgreSQL startup sequence and
 /// is ready for query forwarding.
 pub struct ServerConn {
-    framed: Framed<TcpStream, BackendCodec>,
-    /// The last value that the server reported for each setting. A loan shares the map that it
+    framed: Framed<TcpStream, Codec>,
+    /// The last `ParameterStatus` of the server for each setting. A loan shares the map that it
     /// started with, so only a change copies it.
-    pub params: Arc<BTreeMap<String, String>>,
-    pub backend_key: (i32, i32),
+    pub params: Arc<BTreeMap<Bytes, Frame>>,
+    /// The `BackendKeyData` message of the login.
+    pub backend_key: Option<Frame>,
     pub created_at: Instant,
     /// Per-connection prepared-statement state: which canonical statements
     /// are prepared on this backend, plus the bookkeeping to filter the
@@ -56,28 +57,24 @@ pub struct ServerConn {
 
 impl ServerConn {
     /// Sends a message to the server.
-    pub async fn send(&mut self, message: FrontendMessage) -> Result<(), ProtocolError> {
+    pub async fn send(&mut self, frame: Frame) -> Result<(), ProtocolError> {
         // Ahead of the write, because a dropped future leaves half a message behind.
         self.at_rest = false;
-        self.framed.send(message).await
+        self.framed.send(frame).await
     }
 
     /// Receives the next message of the server, or `None` at the end of the stream.
-    pub async fn next(&mut self) -> Result<Option<BackendMessage>, ProtocolError> {
-        let message = self.framed.next().await.transpose()?;
-        match &message {
-            Some(BackendMessage::ReadyForQuery(status)) => {
-                self.at_rest = *status == TransactionStatus::Idle;
-            }
-            Some(BackendMessage::CommandComplete(tag)) if tag == "PREPARE" => {
-                self.ran_prepare = true;
-            }
-            Some(BackendMessage::ParameterStatus { name, value }) => {
-                Arc::make_mut(&mut self.params).insert(name.clone(), value.clone());
-            }
+    pub async fn next(&mut self) -> Result<Option<Frame>, ProtocolError> {
+        let Some(frame) = self.framed.next().await.transpose()? else {
+            return Ok(None);
+        };
+        match frame.tag {
+            backend::READY_FOR_QUERY => self.at_rest = Status::read(&frame)? == Status::Idle,
+            backend::COMMAND_COMPLETE => self.ran_prepare |= frame.body == b"PREPARE\0"[..],
+            backend::PARAMETER_STATUS => note_setting(Arc::make_mut(&mut self.params), &frame)?,
             _ => {}
         }
-        Ok(message)
+        Ok(Some(frame))
     }
 
     /// Whether nothing went out since the last idle `ReadyForQuery`. Only then can another client
@@ -91,6 +88,13 @@ impl ServerConn {
     pub fn is_silent(&self) -> bool {
         sock::is_silent(&self.framed)
     }
+}
+
+/// Keeps the last report of the server about a setting.
+fn note_setting(params: &mut BTreeMap<Bytes, Frame>, report: &Frame) -> Result<(), ProtocolError> {
+    let report = report.detached();
+    params.insert(backend::setting(&report)?, report);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -378,15 +382,15 @@ pub(crate) async fn connect_tcp(addr: &str, timeout: Duration) -> anyhow::Result
 
 /// Read the next startup message, logging each notice ahead of it.
 pub(crate) async fn next_startup_message(
-    framed: &mut Framed<TcpStream, BackendCodec>,
+    framed: &mut Framed<TcpStream, Codec>,
     upstream_addr: &str,
-) -> Result<Option<BackendMessage>, ProtocolError> {
+) -> Result<Option<Frame>, ProtocolError> {
     loop {
         match framed.next().await.transpose()? {
-            Some(BackendMessage::NoticeResponse(notice)) => tracing::debug!(
+            Some(frame) if frame.tag == backend::NOTICE_RESPONSE => tracing::debug!(
                 upstream = %upstream_addr,
                 "notice during upstream startup: {}",
-                notice.message().unwrap_or("unknown")
+                Fields::read(&frame).message()
             ),
             other => return Ok(other),
         }
@@ -417,34 +421,27 @@ pub(crate) async fn connect_server(
     let connect_start = Instant::now();
     async {
         let stream = connect_tcp(upstream_addr, connect_timeout).await?;
-        let mut framed = Framed::new(stream, BackendCodec::new());
+        let mut framed = Framed::new(stream, Codec::STARTUP);
 
         // Build startup parameters: user and database are required, then append
         // application_name and GUC options from the config.
-        let mut startup_params = vec![
-            ("user".into(), user.into()),
-            ("database".into(), database.into()),
-        ];
+        let mut startup_params = vec![("user", user), ("database", database)];
         if let Some(ref app_name) = params.application_name {
-            startup_params.push(("application_name".into(), app_name.clone()));
+            startup_params.push(("application_name", app_name));
         }
-        if !params.options.is_empty() {
-            let options: String = params
-                .options
-                .iter()
-                .map(|(k, v)| format!("-c {}={}", escape(k), escape(v)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            startup_params.push(("options".into(), options));
+        let options = params
+            .options
+            .iter()
+            .map(|(k, v)| format!("-c {}={}", escape(k), escape(v)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !options.is_empty() {
+            startup_params.push(("options", &options));
         }
 
         // Send startup message.
-        framed
-            .send(FrontendMessage::Startup(Startup {
-                version: ProtocolVersion { major: 3, minor: 0 },
-                parameters: startup_params,
-            }))
-            .await?;
+        framed.send(frontend::startup(&startup_params)).await?;
+        *framed.codec_mut() = Codec::REGULAR;
 
         // Collect startup responses. Named `server_params` to avoid
         // shadowing the `params: &UserParameters` function argument
@@ -452,61 +449,59 @@ pub(crate) async fn connect_server(
         // back, not the GUC settings the client sent in the startup
         // message.
         let mut server_params = BTreeMap::new();
-        let mut backend_key = (0, 0);
+        let mut backend_key = None;
 
         loop {
-            match next_startup_message(&mut framed, upstream_addr)
+            let frame = next_startup_message(&mut framed, upstream_addr)
                 .await
                 .context("reading startup response")?
-            {
-                Some(BackendMessage::AuthenticationOk) => {}
-                Some(BackendMessage::AuthenticationCleartextPassword) => {
-                    let pw = password.context(
-                        "upstream requires password auth but no password found in .pgpass",
-                    )?;
-                    framed
-                        .send(FrontendMessage::PasswordMessage(pw.as_bytes().to_vec()))
-                        .await?;
-                }
-                Some(BackendMessage::AuthenticationMd5Password { .. }) => {
-                    anyhow::bail!(
-                        "upstream {upstream_addr} requested MD5 auth — \
-                         use SCRAM-SHA-256 or trust instead"
-                    );
-                }
-                Some(BackendMessage::AuthenticationSasl { mechanisms }) => {
-                    if !mechanisms.iter().any(|m| m == "SCRAM-SHA-256") {
-                        anyhow::bail!(
-                            "upstream {upstream_addr} requires unsupported SASL mechanism: {mechanisms:?}"
-                        );
+                .context("upstream closed during startup")?;
+            match frame.tag {
+                backend::AUTHENTICATION => {
+                    let step = Authentication::read(&frame)?;
+                    match step.code {
+                        Authentication::OK => {}
+                        Authentication::CLEARTEXT_PASSWORD => {
+                            let pw = password.context(
+                                "upstream requires password auth but no password found in .pgpass",
+                            )?;
+                            framed.send(frontend::password(pw.as_bytes())).await?;
+                        }
+                        Authentication::MD5_PASSWORD => {
+                            anyhow::bail!(
+                                "upstream {upstream_addr} requested MD5 auth — \
+                                 use SCRAM-SHA-256 or trust instead"
+                            );
+                        }
+                        Authentication::SASL => {
+                            if !step.offers("SCRAM-SHA-256") {
+                                anyhow::bail!(
+                                    "upstream {upstream_addr} requires unsupported SASL mechanism: {:?}",
+                                    step.data
+                                );
+                            }
+                            let pw = password.context(
+                                "upstream requires SCRAM auth but no password found in .pgpass",
+                            )?;
+                            auth::scram::client::authenticate(&mut framed, pw)
+                                .await
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        }
+                        code => anyhow::bail!(
+                            "upstream {upstream_addr} requires unsupported auth type {code}"
+                        ),
                     }
-                    let pw = password.context(
-                        "upstream requires SCRAM auth but no password found in .pgpass",
-                    )?;
-                    auth::scram::client::authenticate(&mut framed, pw)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
-                Some(BackendMessage::ParameterStatus { name, value }) => {
-                    server_params.insert(name, value);
+                backend::PARAMETER_STATUS => note_setting(&mut server_params, &frame)?,
+                backend::BACKEND_KEY_DATA => backend_key = Some(frame.detached()),
+                backend::READY_FOR_QUERY => break,
+                backend::ERROR_RESPONSE => {
+                    anyhow::bail!("upstream startup error: {}", Fields::read(&frame).message());
                 }
-                Some(BackendMessage::BackendKeyData {
-                    process_id,
-                    secret_key,
-                }) => {
-                    backend_key = (process_id, secret_key);
-                }
-                Some(BackendMessage::ReadyForQuery(_)) => break,
-                Some(BackendMessage::ErrorResponse(err)) => {
-                    anyhow::bail!(
-                        "upstream startup error: {}",
-                        err.message().unwrap_or("unknown")
-                    );
-                }
-                Some(other) => {
-                    anyhow::bail!("unexpected message during upstream startup: {other:?}");
-                }
-                None => anyhow::bail!("upstream closed during startup"),
+                other => anyhow::bail!(
+                    "unexpected message of type {:?} during upstream startup",
+                    char::from(other)
+                ),
             }
         }
 

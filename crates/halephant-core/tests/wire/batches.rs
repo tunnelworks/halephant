@@ -101,6 +101,44 @@ async fn a_transaction_in_a_single_write() {
 
 #[tokio::test]
 #[ignore = "needs the servers of tests/compose.yml"]
+async fn as_many_parameters_as_a_count_can_say() {
+    compare(async |client| {
+        let count = u16::MAX;
+        let int4: u32 = 23;
+        let types = int4.to_be_bytes().repeat(count.into());
+        let text = format!("\0select ${count}\0");
+        let batch = [
+            frame(
+                b'P',
+                &[text.as_bytes(), &count.to_be_bytes(), &types].concat(),
+            ),
+            describe(STATEMENT, ""),
+            bind("", "", &["1"].repeat(count.into())),
+            execute("", 0),
+            sync(),
+        ];
+        client.ask([batch.concat()]).await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn messages_that_the_server_refuses() {
+    compare(async |client| {
+        client
+            .ask([
+                [frame(b'P', b"\0select 1\0\0\x01"), sync()].concat(),
+                [parse("", "select 1"), frame(b'B', b"\0\0\0\x01"), sync()].concat(),
+                [describe(b'?', ""), sync()].concat(),
+            ])
+            .await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
 async fn a_portal_in_pieces() {
     compare(async |client| {
         let open = [

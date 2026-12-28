@@ -9,7 +9,7 @@ use tracing::{debug, trace, warn};
 use crate::config::Config;
 use crate::errors;
 use crate::messages;
-use crate::proto::codec::FrontendCodec;
+use crate::proto::frame::Codec;
 
 use query::VerifierCache;
 
@@ -93,7 +93,7 @@ impl Authenticator {
     ))]
     pub async fn authenticate(
         &self,
-        client: &mut Framed<TcpStream, FrontendCodec>,
+        client: &mut Framed<TcpStream, Codec>,
         database: &str,
         user: &str,
         config: &Config,

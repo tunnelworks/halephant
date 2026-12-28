@@ -67,3 +67,15 @@ async fn channel_names_of_a_shared_listener() {
         assert!(direct.contains(&shared[0]), "{}", transcript(&shared));
     }
 }
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn a_channel_name_that_is_no_utf8() {
+    let proxy = Proxy::start().await;
+    for target in [primary(), proxy.pool("multiplex")] {
+        let mut client = Client::login(&target).await;
+        let replies = client.ask([frame(b'Q', b"listen \"caf\xe9\"\0")]).await;
+        let error = String::from_utf8_lossy(&replies[0].body()).into_owned();
+        assert!(error.contains("\0C22021\0"), "{}", transcript(&replies));
+    }
+}

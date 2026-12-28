@@ -19,15 +19,16 @@
 //! the party *proving* knowledge of the password here, not the party verifying
 //! a proof.
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tinyscram::ClientSession;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
 use crate::errors;
-use crate::proto::backend::BackendMessage;
-use crate::proto::codec::BackendCodec;
-use crate::proto::frontend::FrontendMessage;
+use crate::proto::backend::{self, Authentication, Fields};
+use crate::proto::frame::Codec;
+use crate::proto::frontend;
 
 use super::server::map_scram;
 
@@ -47,7 +48,7 @@ fn sasl_initial_response(client_first: &[u8]) -> Vec<u8> {
 /// SCRAM-SHA-256 in the mechanism list. On success, `AuthenticationOk` has been
 /// consumed from the stream.
 pub async fn authenticate(
-    framed: &mut Framed<TcpStream, BackendCodec>,
+    framed: &mut Framed<TcpStream, Codec>,
     password: &str,
 ) -> Result<(), errors::AuthError> {
     // PostgreSQL carries the username in StartupMessage; SCRAM's `n=<authcid>`
@@ -58,26 +59,10 @@ pub async fn authenticate(
     // Send SASLInitialResponse wrapping client-first.
     let client_first = session.client_first();
     framed
-        .send(FrontendMessage::PasswordMessage(sasl_initial_response(
-            &client_first,
-        )))
+        .send(frontend::password(&sasl_initial_response(&client_first)))
         .await?;
 
-    // Read AuthenticationSASLContinue (server-first).
-    let server_first = match framed.next().await.transpose()? {
-        Some(BackendMessage::AuthenticationSaslContinue { data }) => data,
-        Some(BackendMessage::ErrorResponse(err)) => {
-            return Err(errors::AuthError::VerifierFetch(format!(
-                "SCRAM auth error: {}",
-                err.message().unwrap_or("unknown")
-            )));
-        }
-        other => {
-            return Err(errors::AuthError::Protocol(format!(
-                "expected AuthenticationSASLContinue, got {other:?}"
-            )));
-        }
-    };
+    let server_first = next_step(framed, Authentication::SASL_CONTINUE).await?;
 
     // Offload `handle_server_first` to the blocking pool: it runs PBKDF2 with
     // a server-supplied iteration count. Move the session in and back out so
@@ -91,37 +76,40 @@ pub async fn authenticate(
     .map_err(|e| errors::AuthError::Protocol(format!("pbkdf2 task failed: {e}")))?;
     let client_final = client_final.map_err(map_scram)?;
 
-    framed
-        .send(FrontendMessage::PasswordMessage(client_final))
-        .await?;
+    framed.send(frontend::password(&client_final)).await?;
 
-    // Read AuthenticationSASLFinal (server-final).
-    match framed.next().await.transpose()? {
-        Some(BackendMessage::AuthenticationSaslFinal { data }) => {
-            session.handle_server_final(&data).map_err(map_scram)?;
-        }
-        Some(BackendMessage::ErrorResponse(err)) => {
-            return Err(errors::AuthError::VerifierFetch(format!(
-                "SCRAM auth failed: {}",
-                err.message().unwrap_or("unknown")
-            )));
-        }
-        other => {
-            return Err(errors::AuthError::Protocol(format!(
-                "expected AuthenticationSASLFinal, got {other:?}"
-            )));
+    let server_final = next_step(framed, Authentication::SASL_FINAL).await?;
+    session
+        .handle_server_final(&server_final)
+        .map_err(map_scram)?;
+
+    next_step(framed, Authentication::OK).await?;
+    Ok(())
+}
+
+/// Reads the data of the next login step, which has to have this code.
+async fn next_step(
+    framed: &mut Framed<TcpStream, Codec>,
+    code: u32,
+) -> Result<Bytes, errors::AuthError> {
+    let frame =
+        framed.next().await.transpose()?.ok_or_else(|| {
+            errors::AuthError::Protocol("upstream closed during SCRAM auth".into())
+        })?;
+    if frame.tag == backend::ERROR_RESPONSE {
+        return Err(errors::AuthError::VerifierFetch(format!(
+            "SCRAM auth failed: {}",
+            Fields::read(&frame).message()
+        )));
+    }
+    if frame.tag == backend::AUTHENTICATION {
+        let step = Authentication::read(&frame)?;
+        if step.code == code {
+            return Ok(step.data);
         }
     }
-
-    // AuthenticationOk follows.
-    match framed.next().await.transpose()? {
-        Some(BackendMessage::AuthenticationOk) => Ok(()),
-        Some(BackendMessage::ErrorResponse(err)) => Err(errors::AuthError::VerifierFetch(format!(
-            "auth failed after SCRAM: {}",
-            err.message().unwrap_or("unknown")
-        ))),
-        other => Err(errors::AuthError::Protocol(format!(
-            "expected AuthenticationOk, got {other:?}"
-        ))),
-    }
+    Err(errors::AuthError::Protocol(format!(
+        "expected step {code} of the SCRAM auth, got a message of type {:?}",
+        char::from(frame.tag)
+    )))
 }

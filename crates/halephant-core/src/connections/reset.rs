@@ -6,9 +6,8 @@ use anyhow::{Context, bail};
 use tokio::time::timeout;
 
 use super::server::ServerConn;
-use crate::proto::backend::BackendMessage;
-use crate::proto::frontend::FrontendMessage;
-use crate::proto::types::TransactionStatus;
+use crate::proto::backend::{self, Fields, Status};
+use crate::proto::frontend;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -48,22 +47,25 @@ async fn restore(conn: &mut ServerConn) -> anyhow::Result<()> {
         text.push_str(" DEALLOCATE ALL");
         conn.statements.discard_all();
     }
-    conn.send(FrontendMessage::Query(text)).await?;
+    conn.send(frontend::query(text.as_bytes())).await?;
 
     let mut proven = false;
     loop {
-        match conn
+        let frame = conn
             .next()
             .await?
-            .context("the server closed the connection")?
-        {
-            BackendMessage::DataRow(row) => {
-                proven |= row.first().and_then(Option::as_deref) == Some(value.as_bytes());
+            .context("the server closed the connection")?;
+        match frame.tag {
+            backend::DATA_ROW => {
+                proven |= backend::values(&frame)?.first().and_then(Option::as_deref)
+                    == Some(value.as_bytes());
             }
-            BackendMessage::ReadyForQuery(TransactionStatus::Idle) if proven => return Ok(()),
-            BackendMessage::ReadyForQuery(TransactionStatus::Idle) => {}
-            BackendMessage::ReadyForQuery(status) => bail!("the session stays in {status:?}"),
-            BackendMessage::ErrorResponse(e) => bail!("{}", e.message().unwrap_or("unknown")),
+            backend::READY_FOR_QUERY => match Status::read(&frame)? {
+                Status::Idle if proven => return Ok(()),
+                Status::Idle => {}
+                status => bail!("the session stays in {status:?}"),
+            },
+            backend::ERROR_RESPONSE => bail!("{}", Fields::read(&frame).message()),
             _ => {}
         }
     }

@@ -9,9 +9,8 @@ use futures_util::SinkExt;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
-use crate::proto::backend::BackendMessage;
-use crate::proto::codec::FrontendCodec;
-use crate::proto::types::TransactionStatus;
+use crate::proto::backend::{self, Status};
+use crate::proto::frame::Codec;
 
 /// Send a synthetic `CommandComplete(tag)` followed by
 /// `ReadyForQuery(status)` to the client as if the server had
@@ -23,13 +22,11 @@ use crate::proto::types::TransactionStatus;
 /// The transaction forwarder threads the most recent server
 /// `ReadyForQuery` status through to guarantee this.
 pub async fn send_synthetic_ok(
-    client: &mut Framed<TcpStream, FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     tag: &str,
-    status: TransactionStatus,
+    status: Status,
 ) -> anyhow::Result<()> {
-    client
-        .feed(BackendMessage::CommandComplete(tag.to_owned()))
-        .await?;
-    client.send(BackendMessage::ReadyForQuery(status)).await?;
+    client.feed(backend::command_complete(tag)).await?;
+    client.send(backend::ready_for_query(status)).await?;
     Ok(())
 }

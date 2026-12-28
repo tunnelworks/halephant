@@ -11,7 +11,9 @@ use tracing::debug;
 use crate::auth::scram;
 use crate::connections::server::{connect_tcp, next_startup_message};
 use crate::errors;
-use crate::proto;
+use crate::proto::backend::{self, Authentication, Fields};
+use crate::proto::frame::Codec;
+use crate::proto::frontend;
 
 // ---------------------------------------------------------------------------
 // Verifier cache
@@ -178,7 +180,7 @@ async fn fetch_verifier(
         .map_err(|e| {
             errors::AuthError::VerifierFetch(format!("connect to {upstream_addr}: {e}"))
         })?;
-    let mut conn = Framed::new(stream, proto::codec::BackendCodec::new());
+    let mut conn = Framed::new(stream, Codec::STARTUP);
 
     let result = run_auth_query(
         &mut conn,
@@ -193,14 +195,14 @@ async fn fetch_verifier(
 
     // Always send Terminate to cleanly close the admin connection,
     // regardless of whether the query succeeded or failed.
-    let _ = conn.send(proto::frontend::FrontendMessage::Terminate).await;
+    let _ = conn.send(frontend::terminate()).await;
 
     result
 }
 
 /// Run the startup handshake and auth query on an established connection.
 async fn run_auth_query(
-    conn: &mut Framed<TcpStream, proto::codec::BackendCodec>,
+    conn: &mut Framed<TcpStream, Codec>,
     upstream_addr: &str,
     admin_user: &str,
     admin_database: &str,
@@ -208,139 +210,132 @@ async fn run_auth_query(
     auth_query_template: &str,
     target_user: &str,
 ) -> Result<scram::ScramVerifier, errors::AuthError> {
-    conn.send(proto::frontend::FrontendMessage::Startup(
-        proto::frontend::Startup {
-            version: proto::frontend::ProtocolVersion { major: 3, minor: 0 },
-            parameters: vec![
-                ("user".into(), admin_user.into()),
-                ("database".into(), admin_database.into()),
-            ],
-        },
-    ))
+    conn.send(frontend::startup(&[
+        ("user", admin_user),
+        ("database", admin_database),
+    ]))
     .await
     .map_err(|e| errors::AuthError::VerifierFetch(format!("send startup: {e}")))?;
+    *conn.codec_mut() = Codec::REGULAR;
 
     // Consume startup responses until ReadyForQuery.
     loop {
-        match next_startup_message(conn, upstream_addr)
+        let frame = next_startup_message(conn, upstream_addr)
             .await
             .map_err(|e| errors::AuthError::VerifierFetch(format!("admin startup: {e}")))?
-        {
-            Some(
-                proto::backend::BackendMessage::AuthenticationOk
-                | proto::backend::BackendMessage::ParameterStatus { .. }
-                | proto::backend::BackendMessage::BackendKeyData { .. },
-            ) => {}
-            Some(proto::backend::BackendMessage::AuthenticationSasl { mechanisms }) => {
-                if !mechanisms.iter().any(|m| m == "SCRAM-SHA-256") {
-                    return Err(errors::AuthError::VerifierFetch(format!(
-                        "admin connection requires unsupported SASL mechanism: {mechanisms:?}"
-                    )));
+            .ok_or_else(|| {
+                errors::AuthError::VerifierFetch("upstream closed during admin startup".into())
+            })?;
+        match frame.tag {
+            backend::AUTHENTICATION => {
+                let step = Authentication::read(&frame)?;
+                match step.code {
+                    Authentication::OK => {}
+                    Authentication::SASL => {
+                        if !step.offers("SCRAM-SHA-256") {
+                            return Err(errors::AuthError::VerifierFetch(format!(
+                                "admin connection requires unsupported SASL mechanism: {:?}",
+                                step.data
+                            )));
+                        }
+                        let pw = admin_password.ok_or_else(|| {
+                            errors::AuthError::VerifierFetch(
+                                "admin connection requires SCRAM auth but no password in .pgpass"
+                                    .into(),
+                            )
+                        })?;
+                        scram::client::authenticate(conn, pw).await?;
+                    }
+                    Authentication::CLEARTEXT_PASSWORD => {
+                        let pw = admin_password.ok_or_else(|| {
+                            errors::AuthError::VerifierFetch(
+                                "admin connection requires password but none in .pgpass".into(),
+                            )
+                        })?;
+                        conn.send(frontend::password(pw.as_bytes()))
+                            .await
+                            .map_err(|e| {
+                                errors::AuthError::VerifierFetch(format!("send password: {e}"))
+                            })?;
+                    }
+                    code => {
+                        return Err(errors::AuthError::VerifierFetch(format!(
+                            "admin connection requires unsupported auth type {code}"
+                        )));
+                    }
                 }
-                let pw = admin_password.ok_or_else(|| {
-                    errors::AuthError::VerifierFetch(
-                        "admin connection requires SCRAM auth but no password in .pgpass".into(),
-                    )
-                })?;
-                scram::client::authenticate(conn, pw).await?;
             }
-            Some(proto::backend::BackendMessage::AuthenticationCleartextPassword) => {
-                let pw = admin_password.ok_or_else(|| {
-                    errors::AuthError::VerifierFetch(
-                        "admin connection requires password but none in .pgpass".into(),
-                    )
-                })?;
-                conn.send(proto::frontend::FrontendMessage::PasswordMessage(
-                    pw.as_bytes().to_vec(),
-                ))
-                .await
-                .map_err(|e| errors::AuthError::VerifierFetch(format!("send password: {e}")))?;
-            }
-            Some(proto::backend::BackendMessage::ReadyForQuery(_)) => break,
-            Some(proto::backend::BackendMessage::ErrorResponse(err)) => {
+            backend::PARAMETER_STATUS | backend::BACKEND_KEY_DATA => {}
+            backend::READY_FOR_QUERY => break,
+            backend::ERROR_RESPONSE => {
                 return Err(errors::AuthError::VerifierFetch(format!(
                     "admin startup error: {}",
-                    err.message().unwrap_or("unknown")
+                    Fields::read(&frame).message()
                 )));
             }
-            Some(other) => {
+            other => {
                 return Err(errors::AuthError::VerifierFetch(format!(
-                    "unexpected during admin startup: {other:?}"
+                    "unexpected message of type {:?} during admin startup",
+                    char::from(other)
                 )));
-            }
-            None => {
-                return Err(errors::AuthError::VerifierFetch(
-                    "upstream closed during admin startup".into(),
-                ));
             }
         }
     }
 
     // Execute the auth_query using the extended query protocol so the username
     // is sent as a typed parameter, avoiding any string-escaping issues.
-    conn.feed(proto::frontend::FrontendMessage::Parse(
-        proto::frontend::Parse {
-            name: String::new(),
-            query: auth_query_template.to_owned(),
-            param_types: vec![],
-        },
+    let send_error = |e| errors::AuthError::VerifierFetch(format!("send auth_query: {e}"));
+    let user = target_user.as_bytes();
+    // One parameter, and the text format for it and for the results.
+    let parameters = [
+        &[0, 0, 0, 1],
+        &(user.len() as u32).to_be_bytes()[..],
+        user,
+        &[0, 0],
+    ]
+    .concat();
+    conn.feed(frontend::parse(
+        b"",
+        auth_query_template.as_bytes(),
+        &[0, 0],
     ))
     .await
-    .map_err(|e| errors::AuthError::VerifierFetch(format!("send parse: {e}")))?;
-    conn.feed(proto::frontend::FrontendMessage::Bind(
-        proto::frontend::Bind {
-            portal: String::new(),
-            statement: String::new(),
-            param_formats: vec![],
-            params: vec![Some(target_user.as_bytes().to_vec())],
-            result_formats: vec![],
-        },
-    ))
-    .await
-    .map_err(|e| errors::AuthError::VerifierFetch(format!("send bind: {e}")))?;
-    conn.feed(proto::frontend::FrontendMessage::Execute(
-        proto::frontend::Execute {
-            portal: String::new(),
-            max_rows: 0,
-        },
-    ))
-    .await
-    .map_err(|e| errors::AuthError::VerifierFetch(format!("send execute: {e}")))?;
-    conn.send(proto::frontend::FrontendMessage::Sync)
+    .map_err(send_error)?;
+    conn.feed(frontend::bind(b"", b"", &parameters))
         .await
-        .map_err(|e| errors::AuthError::VerifierFetch(format!("send sync: {e}")))?;
+        .map_err(send_error)?;
+    conn.feed(frontend::execute(b""))
+        .await
+        .map_err(send_error)?;
+    conn.send(frontend::sync()).await.map_err(send_error)?;
 
     // Read the result.
     let mut verifier_str: Option<String> = None;
 
     loop {
-        match conn
+        let frame = conn
             .next()
             .await
             .transpose()
             .map_err(|e| errors::AuthError::VerifierFetch(format!("auth_query: {e}")))?
-        {
-            Some(proto::backend::BackendMessage::DataRow(cols)) => {
-                if cols.len() >= 2
-                    && let Some(ref data) = cols[1]
-                {
+            .ok_or_else(|| {
+                errors::AuthError::VerifierFetch("upstream closed during auth_query".into())
+            })?;
+        match frame.tag {
+            backend::DATA_ROW => {
+                if let Some(Some(data)) = backend::values(&frame)?.get(1) {
                     verifier_str = Some(String::from_utf8_lossy(data).into_owned());
                 }
             }
-            Some(proto::backend::BackendMessage::ReadyForQuery(_)) => break,
-            Some(proto::backend::BackendMessage::ErrorResponse(err)) => {
+            backend::READY_FOR_QUERY => break,
+            backend::ERROR_RESPONSE => {
                 return Err(errors::AuthError::VerifierFetch(format!(
                     "auth_query error: {}",
-                    err.message().unwrap_or("unknown")
+                    Fields::read(&frame).message()
                 )));
             }
-            None => {
-                return Err(errors::AuthError::VerifierFetch(
-                    "upstream closed during auth_query".into(),
-                ));
-            }
             // ParseComplete, BindComplete, RowDescription, CommandComplete, notices, etc.
-            Some(_) => {}
+            _ => {}
         }
     }
 

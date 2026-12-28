@@ -7,10 +7,9 @@ use tracing::trace;
 
 use crate::connections::server::{Reply, ServerConn};
 use crate::pool::PoolManager;
-use crate::proto::backend::BackendMessage;
-use crate::proto::codec::FrontendCodec;
-use crate::proto::frontend::FrontendMessage;
-use crate::proto::types::TransactionStatus;
+use crate::proto::backend::{self, Status};
+use crate::proto::frame::Codec;
+use crate::proto::frontend;
 use crate::proxy::intercept::{handle_close_intercept, handle_deallocate_intercept};
 use crate::proxy::prepared::{ClientPrepared, PreparedGuard, rewrite_outbound};
 use crate::sql;
@@ -30,7 +29,7 @@ use crate::sql;
 /// collision-free hashes; the per-backend cache that records them persists
 /// across sessions, while the per-client name map is dropped on disconnect.
 pub async fn forward(
-    client: &mut Framed<TcpStream, FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     server: &mut ServerConn,
     pools: &Arc<PoolManager>,
 ) -> anyhow::Result<()> {
@@ -44,19 +43,19 @@ pub async fn forward(
 }
 
 async fn forward_loop(
-    client: &mut Framed<TcpStream, FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     server: &mut ServerConn,
     pools: &Arc<PoolManager>,
     client_prepared: &mut ClientPrepared,
 ) -> anyhow::Result<()> {
     // Track the latest backend transaction status so intercepted
     // messages (DEALLOCATE) can synthesize an accurate ReadyForQuery.
-    let mut last_status = TransactionStatus::Idle;
+    let mut last_status = Status::Idle;
 
     loop {
         tokio::select! {
             msg = client.next() => match msg.transpose()? {
-                Some(FrontendMessage::Terminate) => {
+                Some(msg) if msg.tag == frontend::TERMINATE => {
                     trace!("client sent Terminate");
                     return Ok(());
                 }
@@ -72,8 +71,9 @@ async fn forward_loop(
                     // SQL body is classified once here, and only for the
                     // simple query protocol — a Parse-carried DEALLOCATE
                     // is prepared, not executed, and is forwarded.
-                    if let FrontendMessage::Query(query) = &msg {
-                        let stmt = sql::parse(query);
+                    if msg.tag == frontend::QUERY {
+                        let text = frontend::text(&msg)?;
+                        let stmt = sql::parse(&String::from_utf8_lossy(&text));
                         if handle_deallocate_intercept(
                             &stmt,
                             client_prepared,
@@ -101,27 +101,29 @@ async fn forward_loop(
                 // Filter out completions that answer Parse/Close messages
                 // halephant injected on the client's behalf — same rules as
                 // transaction mode, driven by the per-connection FIFO.
-                Some(BackendMessage::ParseComplete) => match server.statements.next_parse_reply() {
-                    Reply::Suppress => trace!("suppressing injected ParseComplete"),
-                    Reply::Forward => client.send(BackendMessage::ParseComplete).await?,
-                },
-                Some(BackendMessage::CloseComplete) => match server.statements.next_close_reply() {
-                    Reply::Suppress => trace!("suppressing injected CloseComplete"),
-                    Reply::Forward => client.send(BackendMessage::CloseComplete).await?,
-                },
-                Some(BackendMessage::ReadyForQuery(status)) => {
-                    last_status = status;
-                    client.send(BackendMessage::ReadyForQuery(status)).await?;
+                Some(msg) if msg.tag == backend::PARSE_COMPLETE => {
+                    match server.statements.next_parse_reply() {
+                        Reply::Suppress => trace!("suppressing injected ParseComplete"),
+                        Reply::Forward => client.send(msg).await?,
+                    }
                 }
-                Some(BackendMessage::ErrorResponse(ref err)) => {
+                Some(msg) if msg.tag == backend::CLOSE_COMPLETE => {
+                    match server.statements.next_close_reply() {
+                        Reply::Suppress => trace!("suppressing injected CloseComplete"),
+                        Reply::Forward => client.send(msg).await?,
+                    }
+                }
+                Some(msg) if msg.tag == backend::READY_FOR_QUERY => {
+                    last_status = Status::read(&msg)?;
+                    client.send(msg).await?;
+                }
+                Some(msg) if msg.tag == backend::ERROR_RESPONSE => {
                     // Roll back optimistic prepared-statement inserts the
                     // aborted batch will never confirm — essential here
                     // because session mode reuses one backend for the whole
                     // session with no per-transaction checkout to reset it.
                     server.statements.roll_back_after_error();
-                    client
-                        .send(BackendMessage::ErrorResponse(err.clone()))
-                        .await?;
+                    client.send(msg).await?;
                 }
                 Some(msg) => {
                     trace!(?msg, "server -> client");

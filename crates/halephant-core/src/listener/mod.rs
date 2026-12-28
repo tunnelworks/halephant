@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, trace, warn};
@@ -16,9 +18,10 @@ use tracing::{debug, trace, warn};
 use crate::auth::pgpass::Pgpass;
 use crate::config::cluster::pool::user::UserParameters;
 use crate::connections::server::{ServerConn, connect_server};
-use crate::proto::backend::BackendMessage;
-use crate::proto::frontend::FrontendMessage;
-
+use crate::errors::ProtocolError;
+use crate::proto::backend::{self, Fields};
+use crate::proto::frame::Frame;
+use crate::proto::frontend;
 use crate::topology::TopologyManager;
 
 // ---------------------------------------------------------------------------
@@ -28,9 +31,17 @@ use crate::topology::TopologyManager;
 /// A notification received from the shared listener connection.
 #[derive(Debug, Clone)]
 pub struct Notification {
-    pub process_id: i32,
-    pub channel: String,
-    pub payload: String,
+    channel: Bytes,
+    frame: Frame,
+}
+
+impl Notification {
+    fn read(frame: Frame) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            channel: backend::channel(&frame)?,
+            frame,
+        })
+    }
 }
 
 /// Manages shared listener connections for all pools.
@@ -210,19 +221,14 @@ impl ClientNotifications {
 
     /// Wait for a notification on a channel this client subscribes to.
     /// Returns `None` when the broadcast channel is closed.
-    pub async fn recv(&mut self) -> Option<BackendMessage> {
+    pub async fn recv(&mut self) -> Option<Frame> {
         loop {
             match self.rx.recv().await {
-                Ok(n) if self.channels.contains(&n.channel) => {
-                    return Some(BackendMessage::NotificationResponse(
-                        crate::proto::backend::Notification {
-                            process_id: n.process_id,
-                            channel: n.channel,
-                            payload: n.payload,
-                        },
-                    ));
+                Ok(n) => {
+                    if str::from_utf8(&n.channel).is_ok_and(|name| self.channels.contains(name)) {
+                        return Some(n.frame);
+                    }
                 }
-                Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(missed = n, "client lagged behind notification stream");
                 }
@@ -379,7 +385,7 @@ async fn run_listener(
     };
     for channel in &channels_to_restore {
         let query = format!("LISTEN \"{}\"", channel.replace('"', "\"\""));
-        conn.send(FrontendMessage::Query(query)).await?;
+        conn.send(frontend::query(query.as_bytes())).await?;
         drain_response(&mut conn, &pool.tx).await?;
     }
     if !channels_to_restore.is_empty() {
@@ -410,25 +416,21 @@ async fn run_listener(
             cmd = cmd_rx.recv() => match cmd {
                 Some(ListenCmd::Listen(ch)) => {
                     let query = format!("LISTEN \"{}\"", ch.replace('"', "\"\""));
-                    conn.send(FrontendMessage::Query(query)).await?;
+                    conn.send(frontend::query(query.as_bytes())).await?;
                     drain_response(&mut conn, &pool.tx).await?;
                     trace!(channel = %ch, "shared listener: LISTEN");
                 }
                 Some(ListenCmd::Unlisten(ch)) => {
                     let query = format!("UNLISTEN \"{}\"", ch.replace('"', "\"\""));
-                    conn.send(FrontendMessage::Query(query)).await?;
+                    conn.send(frontend::query(query.as_bytes())).await?;
                     drain_response(&mut conn, &pool.tx).await?;
                     trace!(channel = %ch, "shared listener: UNLISTEN");
                 }
                 None => return Ok(()), // all handles dropped
             },
             msg = conn.next() => match msg? {
-                Some(BackendMessage::NotificationResponse(n)) => {
-                    let _ = pool.tx.send(Notification {
-                        process_id: n.process_id,
-                        channel: n.channel,
-                        payload: n.payload,
-                    });
+                Some(frame) if frame.tag == backend::NOTIFICATION_RESPONSE => {
+                    let _ = pool.tx.send(Notification::read(frame)?);
                 }
                 Some(_) => {} // ignore notices, parameter status, etc.
                 None => anyhow::bail!("listener connection closed"),
@@ -444,24 +446,20 @@ async fn drain_response(
     tx: &broadcast::Sender<Notification>,
 ) -> anyhow::Result<()> {
     loop {
-        match conn.next().await? {
-            Some(BackendMessage::ReadyForQuery(_)) => return Ok(()),
-            Some(BackendMessage::NotificationResponse(n)) => {
-                let _ = tx.send(Notification {
-                    process_id: n.process_id,
-                    channel: n.channel,
-                    payload: n.payload,
-                });
+        let frame = conn
+            .next()
+            .await?
+            .context("connection closed during LISTEN/UNLISTEN")?;
+        match frame.tag {
+            backend::READY_FOR_QUERY => return Ok(()),
+            backend::NOTIFICATION_RESPONSE => {
+                let _ = tx.send(Notification::read(frame)?);
             }
-            Some(BackendMessage::ErrorResponse(e)) => {
-                anyhow::bail!(
-                    "LISTEN/UNLISTEN error: {}",
-                    e.message().unwrap_or("unknown")
-                );
+            backend::ERROR_RESPONSE => {
+                anyhow::bail!("LISTEN/UNLISTEN error: {}", Fields::read(&frame).message());
             }
-            None => anyhow::bail!("connection closed during LISTEN/UNLISTEN"),
             // CommandComplete, notices, etc.
-            Some(_) => {}
+            _ => {}
         }
     }
 }

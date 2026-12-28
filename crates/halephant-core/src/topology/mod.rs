@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -16,8 +17,8 @@ use crate::config::cluster::ClusterConfig;
 use crate::config::cluster::pool::user::UserParameters;
 use crate::connections::server::{ServerConn, connect_server};
 use crate::pool::PoolManager;
-use crate::proto::backend::BackendMessage;
-use crate::proto::frontend::FrontendMessage;
+use crate::proto::backend::{self, Fields};
+use crate::proto::frontend;
 
 /// Failed probes in a row that take the role of a node away.
 const FAILED_PROBES: u32 = 3;
@@ -289,7 +290,7 @@ async fn probe(addr: &str, cluster: &ClusterConfig, pgpass: &Pgpass) -> anyhow::
         let params = UserParameters::default();
         let mut conn = connect_server(addr, database, user, password, &params, 0, deadline).await?;
         let probe = query_role(&mut conn).await?;
-        let _ = conn.send(FrontendMessage::Terminate).await;
+        let _ = conn.send(frontend::terminate()).await;
         anyhow::Ok(probe)
     })
     .await
@@ -304,19 +305,22 @@ async fn probe(addr: &str, cluster: &ClusterConfig, pgpass: &Pgpass) -> anyhow::
     otel.status_description,
 ))]
 async fn query_role(conn: &mut ServerConn) -> anyhow::Result<Probe> {
-    conn.send(FrontendMessage::Query(ROLE_QUERY.into())).await?;
+    conn.send(frontend::query(ROLE_QUERY.as_bytes())).await?;
 
     let mut probe = None;
     loop {
-        match conn.next().await? {
-            Some(BackendMessage::DataRow(cols)) => probe = parse_role(&cols),
-            Some(BackendMessage::ReadyForQuery(_)) => break,
-            Some(BackendMessage::ErrorResponse(e)) => {
-                anyhow::bail!("role query failed: {}", e.message().unwrap_or("unknown"));
+        let frame = conn
+            .next()
+            .await?
+            .context("upstream closed during the role query")?;
+        match frame.tag {
+            backend::DATA_ROW => probe = parse_role(&backend::values(&frame)?),
+            backend::READY_FOR_QUERY => break,
+            backend::ERROR_RESPONSE => {
+                anyhow::bail!("role query failed: {}", Fields::read(&frame).message());
             }
-            None => anyhow::bail!("upstream closed during the role query"),
             // RowDescription, CommandComplete, etc.
-            Some(_) => {}
+            _ => {}
         }
     }
     let probe = probe.context("unexpected answer to the role query")?;
@@ -327,11 +331,11 @@ async fn query_role(conn: &mut ServerConn) -> anyhow::Result<Probe> {
 
 /// Reads the row of `ROLE_QUERY`. The name of a WAL file starts with the timeline, as eight
 /// hexadecimal digits.
-fn parse_role(cols: &[Option<Vec<u8>>]) -> Option<Probe> {
+fn parse_role(cols: &[Option<Bytes>]) -> Option<Probe> {
     let [Some(in_recovery), wal_file] = cols else {
         return None;
     };
-    match in_recovery.as_slice() {
+    match &in_recovery[..] {
         b"t" => Some(Probe::Replica),
         b"f" => {
             let digits = wal_file.as_ref()?.get(..8)?;
@@ -464,7 +468,8 @@ mod tests {
 
     #[test]
     fn a_role_needs_an_answer_that_names_it() {
-        let parse = |cols: [Option<&str>; 2]| parse_role(&cols.map(|col| col.map(Into::into)));
+        let parse =
+            |cols: [Option<&'static str>; 2]| parse_role(&cols.map(|col| col.map(Into::into)));
 
         assert_eq!(parse([Some("t"), None]), Some(Replica));
         assert_eq!(

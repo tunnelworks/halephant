@@ -53,6 +53,28 @@ async fn two_clients_with_the_same_name() {
 
 #[tokio::test]
 #[ignore = "needs the servers of tests/compose.yml"]
+async fn the_same_bytes_in_two_encodings() {
+    compare(async |client| {
+        let run = |name| {
+            let prepare = parse(name, "select 'é'");
+            [prepare, bind("", name, &[]), execute("", 0), sync()].concat()
+        };
+        client
+            .ask([
+                query("begin"),
+                query("set names 'latin1'"),
+                run("two characters"),
+                query("set names 'utf8'"),
+                run("one character"),
+                query("commit"),
+            ])
+            .await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
 async fn more_statements_than_the_limit() {
     compare(async |client| {
         let prepare = [

@@ -1,3 +1,3 @@
 mod backend;
-mod codec;
+mod frame;
 mod frontend;

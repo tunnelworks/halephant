@@ -7,15 +7,16 @@
 //! types, then calls `StatementStore::add_ref` so every subsequent
 //! client that submits the same statement text shares a single
 //! entry. When a server connection is missing a canonical statement,
-//! the pool looks up the original `Parse` via [`StatementStore::get`]
+//! the pool looks up the `Parse` via [`StatementStore::get`]
 //! and replays it; when the last referencing client drops, the entry
 //! is reclaimed.
 
 use std::collections::HashMap;
 
-use crate::proto::frontend::Parse;
+use crate::proto::frame::Frame;
+use crate::proto::frontend::{self, Parse};
 
-/// Stores the original Parse messages keyed by canonical name, with reference
+/// Stores the Parse messages under their canonical names, with reference
 /// counting. Entries are removed when no client references them.
 #[derive(Default)]
 pub struct StatementStore {
@@ -23,7 +24,7 @@ pub struct StatementStore {
 }
 
 struct StoreEntry {
-    parse: Parse,
+    parse: Frame,
     refs: usize,
 }
 
@@ -34,11 +35,14 @@ impl StatementStore {
 
     /// Increment the reference count for a canonical name, inserting the Parse
     /// if this is the first reference.
-    pub(crate) fn add_ref(&mut self, canon: String, mut parse: Parse) {
-        let entry = self.statements.entry(canon).or_insert_with(|| {
-            parse.name = String::new();
-            StoreEntry { parse, refs: 0 }
-        });
+    pub(crate) fn add_ref(&mut self, canon: String, parse: &Parse) {
+        let entry = self
+            .statements
+            .entry(canon)
+            .or_insert_with_key(|canon| StoreEntry {
+                parse: frontend::parse(canon.as_bytes(), &parse.query, &parse.types),
+                refs: 0,
+            });
         entry.refs += 1;
     }
 
@@ -53,7 +57,7 @@ impl StatementStore {
     }
 
     /// Get the stored Parse for a canonical name.
-    pub fn get(&self, canon: &str) -> Option<&Parse> {
+    pub fn get(&self, canon: &str) -> Option<&Frame> {
         self.statements.get(canon).map(|e| &e.parse)
     }
 }

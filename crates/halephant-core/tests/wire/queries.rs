@@ -137,6 +137,30 @@ async fn a_reported_setting_ends_with_its_transaction() {
 
 #[tokio::test]
 #[ignore = "needs the servers of tests/compose.yml"]
+async fn a_text_that_is_no_utf8() {
+    compare(async |client| {
+        let batch = [
+            frame(b'P', b"caf\xe9\0select $1::text, 'caf\xe9'\0\0\0"),
+            frame(b'B', b"\0caf\xe9\0\0\0\0\x01\0\0\0\x01\xe9\0\0"),
+            execute("", 0),
+            sync(),
+        ];
+        client
+            .ask([
+                query("begin"),
+                query("set names 'latin1'"),
+                frame(b'Q', b"select 'caf\xe9'\0"),
+                query("do $$ begin raise notice '%', chr(233); end $$"),
+                batch.concat(),
+                query("rollback"),
+            ])
+            .await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
 async fn a_function_call() {
     compare(async |client| {
         let version: u32 = 89;

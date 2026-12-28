@@ -18,10 +18,12 @@ use tokio::sync::Notify;
 use tokio_util::codec::Framed;
 
 use halephant_core::auth::scram::ScramVerifier;
-use halephant_core::proto::backend::{BackendMessage, NoticeFields};
-use halephant_core::proto::codec::FrontendCodec;
-use halephant_core::proto::frontend::FrontendMessage;
-use halephant_core::proto::types::TransactionStatus;
+use halephant_core::proto::backend::{
+    self, Authentication, BACKEND_KEY_DATA, BIND_COMPLETE, DATA_ROW, PARAMETER_STATUS,
+    ROW_DESCRIPTION, Status, authentication, command_complete, ready_for_query,
+};
+use halephant_core::proto::frame::{Codec, Frame};
+use halephant_core::proto::frontend::{self, Parse, Startup};
 use tinyscram::ServerSession;
 
 /// A mock PostgreSQL server that accepts connections and responds to queries.
@@ -54,9 +56,9 @@ pub(crate) enum MockBehavior {
     /// shutting down`) or recovery.
     ErrorOnStartup { code: String, message: String },
     /// Send the message right before the `ReadyForQuery` that ends startup.
-    BeforeReady(BackendMessage),
+    BeforeReady(Frame),
     /// Send the message together with the `ReadyForQuery` that ends startup, right behind it.
-    AfterReady(BackendMessage),
+    AfterReady(Frame),
     /// Answer the reset between two clients without its row.
     ResetWithoutValue,
     /// Never answer the reset between two clients.
@@ -201,25 +203,17 @@ async fn handle_connection(
     received_parses: Arc<Mutex<Vec<String>>>,
     received_startup_users: Arc<Mutex<Vec<String>>>,
 ) -> anyhow::Result<()> {
-    let mut conn = Framed::new(stream, FrontendCodec::new());
+    let mut conn = Framed::new(stream, Codec::STARTUP);
 
-    // Read startup message (may be preceded by SSLRequest).
-    loop {
-        match conn.next().await.transpose()? {
-            Some(FrontendMessage::SslRequest) => {
-                // Respond 'N' (no SSL).
-                use tokio::io::AsyncWriteExt;
-                conn.get_mut().write_all(b"N").await?;
-            }
-            Some(FrontendMessage::Startup(startup)) => {
-                if let Some((_, user)) = startup.parameters.iter().find(|(k, _)| k == "user") {
-                    received_startup_users.lock().push(user.clone());
-                }
-                break;
-            }
-            _ => return Ok(()),
+    let Some(packet) = conn.next().await.transpose()? else {
+        return Ok(());
+    };
+    for (name, value) in Startup::read(&packet)?.parameters {
+        if name == "user" {
+            received_startup_users.lock().push(text(&value));
         }
     }
+    *conn.codec_mut() = Codec::REGULAR;
 
     // Authenticate.
     match &behavior {
@@ -227,35 +221,27 @@ async fn handle_connection(
             scram_server_auth(&mut conn, verifier.clone()).await?;
         }
         MockBehavior::ErrorOnStartup { code, message } => {
-            conn.send(BackendMessage::ErrorResponse(fatal_error(code, message)))
-                .await?;
+            conn.send(backend::error("FATAL", code, message)).await?;
             return Ok(());
         }
         _ => {
-            conn.feed(BackendMessage::AuthenticationOk).await?;
+            conn.feed(authentication(Authentication::OK, b"")).await?;
         }
     }
 
-    conn.feed(BackendMessage::ParameterStatus {
-        name: "server_version".into(),
-        value: "17.0".into(),
-    })
-    .await?;
-    conn.feed(BackendMessage::ParameterStatus {
-        name: "server_encoding".into(),
-        value: "UTF8".into(),
-    })
-    .await?;
-    conn.feed(BackendMessage::BackendKeyData {
-        process_id: process_id as i32,
-        secret_key: 1,
-    })
+    for parameter in [&b"server_version\x0017.0\0"[..], b"server_encoding\0UTF8\0"] {
+        conn.feed(Frame::new(PARAMETER_STATUS, &[parameter]))
+            .await?;
+    }
+    conn.feed(Frame::new(
+        BACKEND_KEY_DATA,
+        &[&process_id.to_be_bytes(), &[0, 0, 0, 1]],
+    ))
     .await?;
     if let MockBehavior::BeforeReady(msg) = &behavior {
         conn.feed(msg.clone()).await?;
     }
-    conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-        .await?;
+    conn.feed(ready_for_query(Status::Idle)).await?;
     if let MockBehavior::AfterReady(msg) = &behavior {
         conn.feed(msg.clone()).await?;
     }
@@ -273,10 +259,11 @@ async fn handle_connection(
             return Ok(());
         };
 
-        match msg {
-            FrontendMessage::Terminate => return Ok(()),
+        match msg.tag {
+            frontend::TERMINATE => return Ok(()),
 
-            FrontendMessage::Query(q) => {
+            frontend::QUERY => {
+                let q = text(&frontend::text(&msg)?);
                 // Record before early-returning so the `CloseOnQuery`
                 // behavior is still observable in `received_queries`.
                 received_queries.lock().push(q.clone());
@@ -297,92 +284,89 @@ async fn handle_connection(
                 for stmt in &stmts {
                     let trimmed = stmt.trim().to_ascii_uppercase();
                     if trimmed.starts_with("SELECT") {
-                        conn.feed(BackendMessage::RowDescription(vec![])).await?;
+                        conn.feed(no_columns()).await?;
                         if trimmed.contains("PG_IS_IN_RECOVERY") {
-                            let row = if is_replica {
-                                vec![Some(b"t".to_vec()), None]
+                            conn.feed(if is_replica {
+                                row(&[Some("t"), None])
                             } else {
-                                let wal_file = b"000000010000000000000001".to_vec();
-                                vec![Some(b"f".to_vec()), Some(wal_file)]
-                            };
-                            conn.feed(BackendMessage::DataRow(row)).await?;
+                                row(&[Some("f"), Some("000000010000000000000001")])
+                            })
+                            .await?;
                         } else if let Some(literal) = stmt.split('\'').nth(1)
                             && !(reset && matches!(behavior, MockBehavior::ResetWithoutValue))
                         {
-                            conn.feed(BackendMessage::DataRow(vec![Some(literal.into())]))
-                                .await?;
+                            conn.feed(row(&[Some(literal)])).await?;
                         }
-                        conn.feed(BackendMessage::CommandComplete("SELECT 1".into()))
-                            .await?;
+                        conn.feed(command_complete("SELECT 1")).await?;
                     } else {
-                        let tag = trimmed.split_whitespace().next().unwrap_or("OK").to_owned();
-                        conn.feed(BackendMessage::CommandComplete(tag)).await?;
+                        let tag = trimmed.split_whitespace().next().unwrap_or("OK");
+                        conn.feed(command_complete(tag)).await?;
                     }
                 }
-                conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-                    .await?;
+                conn.feed(ready_for_query(Status::Idle)).await?;
             }
 
-            FrontendMessage::Parse(parse) => {
-                received_parses.lock().push(parse.name);
-                conn.feed(BackendMessage::ParseComplete).await?;
+            frontend::PARSE => {
+                let parse = Parse::read(&msg)?;
+                received_parses.lock().push(text(&parse.name));
+                conn.feed(backend::parse_complete()).await?;
             }
-            FrontendMessage::Bind(_) => {
-                conn.feed(BackendMessage::BindComplete).await?;
+            frontend::BIND => {
+                conn.feed(Frame::new(BIND_COMPLETE, &[])).await?;
             }
-            FrontendMessage::Describe(_) => {
-                conn.feed(BackendMessage::RowDescription(vec![])).await?;
+            frontend::DESCRIBE => {
+                conn.feed(no_columns()).await?;
             }
-            FrontendMessage::Execute(_) => {
-                conn.feed(BackendMessage::CommandComplete("SELECT 0".into()))
-                    .await?;
+            frontend::EXECUTE => {
+                conn.feed(command_complete("SELECT 0")).await?;
             }
-            FrontendMessage::Sync => {
-                conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-                    .await?;
+            frontend::SYNC => {
+                conn.feed(ready_for_query(Status::Idle)).await?;
             }
-            FrontendMessage::Close(_) => {
-                conn.feed(BackendMessage::CloseComplete).await?;
+            frontend::CLOSE => {
+                conn.feed(backend::close_complete()).await?;
             }
             _ => {}
         }
 
         if !held {
-            SinkExt::<BackendMessage>::flush(&mut conn).await?;
+            SinkExt::flush(&mut conn).await?;
         }
     }
 }
 
-/// Build a FATAL ErrorResponse like PostgreSQL sends when it refuses a
-/// startup attempt outright (for example `57P03` during shutdown).
-fn fatal_error(code: &str, message: &str) -> NoticeFields {
-    NoticeFields {
-        fields: vec![
-            (b'S', "FATAL".to_owned()),
-            (b'C', code.to_owned()),
-            (b'M', message.to_owned()),
-        ],
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The description of a result without columns.
+fn no_columns() -> Frame {
+    Frame::new(ROW_DESCRIPTION, &[&[0; 2]])
+}
+
+fn row(values: &[Option<&str>]) -> Frame {
+    let mut body = (values.len() as u16).to_be_bytes().to_vec();
+    for value in values {
+        let length = value.map_or(-1, |value| value.len() as i32);
+        body.extend(length.to_be_bytes());
+        body.extend(value.unwrap_or_default().as_bytes());
     }
+    Frame::new(DATA_ROW, &[&body])
 }
 
 /// Perform server-side SCRAM-SHA-256 authentication on a mock connection.
 async fn scram_server_auth(
-    conn: &mut Framed<TcpStream, FrontendCodec>,
+    conn: &mut Framed<TcpStream, Codec>,
     verifier: ScramVerifier,
 ) -> anyhow::Result<()> {
     use halephant_core::auth::scram::server::parse_sasl_initial_response;
 
     // Send AuthenticationSASL.
-    conn.send(BackendMessage::AuthenticationSasl {
-        mechanisms: vec!["SCRAM-SHA-256".into()],
-    })
-    .await?;
+    conn.send(authentication(Authentication::SASL, b"SCRAM-SHA-256\0\0"))
+        .await?;
 
     // Read SASLInitialResponse (sent as PasswordMessage).
-    let initial = match conn.next().await.transpose()? {
-        Some(FrontendMessage::PasswordMessage(data)) => data,
-        other => anyhow::bail!("expected SASLInitialResponse, got {other:?}"),
-    };
+    let initial = conn.next().await.unwrap()?.body;
     let (_mechanism, client_first) = parse_sasl_initial_response(&initial)?;
 
     // Process client-first, send server-first.
@@ -390,22 +374,19 @@ async fn scram_server_auth(
     let server_first = server
         .handle_client_first(client_first)
         .map_err(|e| anyhow::anyhow!("scram: {e}"))?;
-    conn.send(BackendMessage::AuthenticationSaslContinue { data: server_first })
+    conn.send(authentication(Authentication::SASL_CONTINUE, &server_first))
         .await?;
 
     // Read SASLResponse (client-final).
-    let client_final = match conn.next().await.transpose()? {
-        Some(FrontendMessage::PasswordMessage(data)) => data,
-        other => anyhow::bail!("expected SASLResponse, got {other:?}"),
-    };
+    let client_final = conn.next().await.unwrap()?.body;
 
     // Verify and send server-final.
     let server_final = server
         .handle_client_final(&client_final)
         .map_err(|e| anyhow::anyhow!("scram: {e}"))?;
-    conn.feed(BackendMessage::AuthenticationSaslFinal { data: server_final })
+    conn.feed(authentication(Authentication::SASL_FINAL, &server_final))
         .await?;
-    conn.send(BackendMessage::AuthenticationOk).await?;
+    conn.send(authentication(Authentication::OK, b"")).await?;
 
     Ok(())
 }

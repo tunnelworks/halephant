@@ -5,12 +5,12 @@
 //!
 //! - [`client::authenticate`] — halephant authenticates *to* an upstream
 //!   PostgreSQL server (pool connect, auth-query probe, topology probe). Takes
-//!   a `Framed<TcpStream, BackendCodec>` plus a plaintext password.
+//!   a framed stream plus a plaintext password.
 //! - [`server::authenticate`] — halephant authenticates a downstream client
-//!   *connecting to halephant*. Takes a `Framed<TcpStream, FrontendCodec>`
-//!   plus a pre-fetched [`ScramVerifier`]. Halephant-level concerns (policy
-//!   check, verifier cache, tracing span) stay in
-//!   [`crate::auth::Authenticator`] and wrap this call.
+//!   *connecting to halephant*. Takes a framed stream plus a pre-fetched
+//!   [`ScramVerifier`]. Halephant-level concerns (policy check, verifier
+//!   cache, tracing span) stay in [`crate::auth::Authenticator`] and wrap
+//!   this call.
 //!
 //! [`ScramVerifier`] is a type alias over `tinyscram::Credential`, so callers
 //! that read its `iterations`, `salt`, `stored_key`, `server_key` fields

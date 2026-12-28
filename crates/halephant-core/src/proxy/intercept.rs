@@ -19,7 +19,9 @@ use tracing::debug;
 
 use crate::listener::ClientNotifications;
 use crate::pool::PoolManager;
-use crate::proto;
+use crate::proto::backend::{self, Status};
+use crate::proto::frame::{Codec, Frame};
+use crate::proto::frontend::{self, Target};
 use crate::proxy::prepared::ClientPrepared;
 use crate::sql;
 
@@ -27,24 +29,21 @@ use crate::sql;
 /// the Close was absorbed and a synthetic CloseComplete was sent to
 /// the client; `false` when the caller should forward normally.
 pub(super) async fn handle_close_intercept(
-    msg: &proto::frontend::FrontendMessage,
+    msg: &Frame,
     client_prepared: &mut ClientPrepared,
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     pools: &Arc<PoolManager>,
 ) -> anyhow::Result<bool> {
-    if let proto::frontend::FrontendMessage::Close(close) = msg
-        && close.kind == proto::frontend::TargetKind::Statement
-    {
-        {
-            let mut store = pools.stmt_store.lock();
-            client_prepared.remove(&close.name, &mut store);
-        }
-        client
-            .send(proto::backend::BackendMessage::CloseComplete)
-            .await?;
-        return Ok(true);
+    if msg.tag != frontend::CLOSE {
+        return Ok(false);
     }
-    Ok(false)
+    let target = Target::read(msg)?;
+    if target.kind != frontend::STATEMENT {
+        return Ok(false);
+    }
+    client_prepared.remove(&target.name, &mut pools.stmt_store.lock());
+    client.send(backend::close_complete()).await?;
+    Ok(true)
 }
 
 /// Intercept `DEALLOCATE name` and `DEALLOCATE ALL` statements in the
@@ -55,9 +54,9 @@ pub(super) async fn handle_close_intercept(
 pub(super) async fn handle_deallocate_intercept(
     stmt: &sql::Statement,
     client_prepared: &mut ClientPrepared,
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     pools: &Arc<PoolManager>,
-    status: proto::types::TransactionStatus,
+    status: Status,
 ) -> anyhow::Result<bool> {
     let sql::Statement::Deallocate { target } = stmt else {
         return Ok(false);
@@ -74,7 +73,7 @@ pub(super) async fn handle_deallocate_intercept(
             // alternative — synthesising a server error — isn't
             // worth the added complexity since clients that
             // DEALLOCATE unknown statements are almost always bugs.
-            client_prepared.remove(name, &mut store);
+            client_prepared.remove(name.as_bytes(), &mut store);
         }
         sql::DeallocateTarget::All => {
             debug!("intercepting DEALLOCATE ALL, releasing all client prepared statements");
@@ -95,12 +94,18 @@ pub(super) async fn handle_deallocate_intercept(
 pub(super) async fn handle_listen_intercept(
     stmt: &sql::Statement,
     notifications: &mut Option<ClientNotifications>,
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
-    status: proto::types::TransactionStatus,
+    client: &mut Framed<TcpStream, Codec>,
+    status: Status,
 ) -> anyhow::Result<bool> {
     match stmt {
         sql::Statement::Listen { channel } => {
             if let Some(notifs) = notifications.as_mut() {
+                // The classifier reads bytes that are not UTF-8 as this character.
+                if channel.contains(char::REPLACEMENT_CHARACTER) {
+                    let message = "the name of a channel has to be valid UTF-8";
+                    crate::messages::error::send_error(client, "22021", message, status).await?;
+                    return Ok(true);
+                }
                 debug!(%channel, "multiplex: subscribing client to channel");
                 notifs.listen(channel);
                 crate::messages::synthetic::send_synthetic_ok(client, "LISTEN", status).await?;

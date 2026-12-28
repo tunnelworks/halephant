@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use arc_swap::ArcSwap;
+use bytes::Buf;
 use futures_util::future::try_join_all;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,13 +15,15 @@ use tokio_util::codec::Framed;
 use halephant_core::auth::Authenticator;
 use halephant_core::config::Config;
 use halephant_core::config::cluster::pool::{ListenMode, PoolMode};
-use halephant_core::connections::server::Reply;
+use halephant_core::connections::server::{Reply, ServerConn};
 use halephant_core::pool::PoolManager;
 use halephant_core::pool::types::{CheckoutError, classify_checkout_error};
-use halephant_core::proto::backend::{BackendMessage, NoticeFields};
-use halephant_core::proto::codec::{BackendCodec, FrontendCodec};
-use halephant_core::proto::frontend::FrontendMessage;
-use halephant_core::proto::types::TransactionStatus;
+use halephant_core::proto::backend::{
+    self, DATA_ROW, ERROR_RESPONSE, Fields, NOTICE_RESPONSE, READY_FOR_QUERY, Status,
+    command_complete, ready_for_query,
+};
+use halephant_core::proto::frame::{Codec, Frame};
+use halephant_core::proto::frontend::{self, sync, terminate};
 use halephant_core::topology::{ClusterTopology, TopologyManager};
 
 use super::test_client_guard;
@@ -169,7 +172,7 @@ fn spawn_tx_forward(
     let usr = user.to_owned();
     tokio::spawn(async move {
         let client = test_client_guard();
-        let mut proxy_client = Framed::new(proxy_stream, FrontendCodec::post_startup());
+        let mut proxy_client = Framed::new(proxy_stream, Codec::REGULAR);
         halephant_core::proxy::transaction::forward(
             &mut proxy_client,
             &pools,
@@ -193,30 +196,48 @@ fn spawn_session_forward(
     tokio::spawn(async move {
         let client = test_client_guard();
         let mut guard = pools.checkout(&client, "testdb", "testuser", false).await?;
-        let mut proxy_client = Framed::new(proxy_stream, FrontendCodec::post_startup());
+        let mut proxy_client = Framed::new(proxy_stream, Codec::REGULAR);
         halephant_core::proxy::session::forward(&mut proxy_client, guard.conn(), &pools).await
     })
 }
 
-/// Send a simple query and collect all response messages until ReadyForQuery.
-async fn query_collect(
-    client: &mut Framed<TcpStream, BackendCodec>,
-    sql: &str,
-) -> Vec<BackendMessage> {
-    client
-        .send(FrontendMessage::Query(sql.into()))
-        .await
-        .unwrap();
+fn query(text: &str) -> Frame {
+    frontend::query(text.as_bytes())
+}
+
+/// Prepares a statement without parameters.
+fn parse(name: &str, query: &str) -> Frame {
+    frontend::parse(name.as_bytes(), query.as_bytes(), &[0; 2])
+}
+
+/// Collect responses until (and including) the next `ReadyForQuery`.
+async fn collect_until_ready(client: &mut Framed<TcpStream, Codec>) -> Vec<Frame> {
     let mut msgs = Vec::new();
     loop {
         let msg = client.next().await.unwrap().unwrap();
-        let is_ready = matches!(msg, BackendMessage::ReadyForQuery(_));
+        let done = msg.tag == READY_FOR_QUERY;
         msgs.push(msg);
-        if is_ready {
-            break;
+        if done {
+            return msgs;
         }
     }
-    msgs
+}
+
+/// Send a simple query and collect all response messages until ReadyForQuery.
+async fn query_collect(client: &mut Framed<TcpStream, Codec>, sql: &str) -> Vec<Frame> {
+    client.send(query(sql)).await.unwrap();
+    collect_until_ready(client).await
+}
+
+/// The types of the messages in their order: `1` for ParseComplete, `2` for
+/// BindComplete, `C` for CommandComplete, `Z` for ReadyForQuery, and so on.
+fn tags(msgs: &[Frame]) -> String {
+    msgs.iter().map(|msg| char::from(msg.tag)).collect()
+}
+
+fn sqlstate(error: &Frame) -> String {
+    let fields = Fields::read(error);
+    String::from_utf8_lossy(fields.get(b'C').unwrap()).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +251,7 @@ async fn connection_reuse() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     // First query — opens a new upstream connection.
     let _ = query_collect(&mut client, "SELECT 1").await;
@@ -254,7 +275,7 @@ async fn connection_reuse() {
         );
     }
 
-    client.send(FrontendMessage::Terminate).await.unwrap();
+    client.send(terminate()).await.unwrap();
     handle.await.unwrap().unwrap();
     mock.stop().await;
 }
@@ -303,29 +324,22 @@ async fn server_close_mid_transaction() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     // Send a query — the mock will accept the pool's startup handshake but
     // close the connection when it receives the forwarded query.
-    client
-        .send(FrontendMessage::Query("SELECT 1".into()))
-        .await
-        .unwrap();
+    client.send(query("SELECT 1")).await.unwrap();
 
     // The proxy should synthesize an ErrorResponse (FATAL 08006) to the client.
     let mut got_error = false;
     loop {
         match client.next().await {
-            Some(Ok(BackendMessage::ErrorResponse(fields))) => {
-                let code = fields
-                    .fields
-                    .iter()
-                    .find(|(k, _)| *k == b'C')
-                    .map(|(_, v)| v.as_str());
-                assert_eq!(code, Some("08006"), "expected connection_failure SQLSTATE");
+            Some(Ok(msg)) if msg.tag == ERROR_RESPONSE => {
+                assert_eq!(sqlstate(&msg), "08006");
                 got_error = true;
             }
-            Some(Ok(BackendMessage::ReadyForQuery(_))) | None => break, // ReadyForQuery or connection closed
+            Some(Ok(msg)) if msg.tag == READY_FOR_QUERY => break,
+            None => break, // connection closed
             _ => {}
         }
     }
@@ -348,12 +362,9 @@ async fn server_close_after_startup() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
-    client
-        .send(FrontendMessage::Query("SELECT 1".into()))
-        .await
-        .unwrap();
+    client.send(query("SELECT 1")).await.unwrap();
 
     // Drain whatever the proxy sends. Depending on timing we may see a
     // synthesized 08006 ErrorResponse or just EOF.
@@ -388,7 +399,7 @@ async fn read_only_user_routing() {
 
     // rouser has max_connections = { replica = 10 } (no primary) — is_read_only.
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "rouser", true);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     let _ = query_collect(&mut client, "SELECT 1").await;
     // The query should have gone to the replica, not the primary.
@@ -398,7 +409,7 @@ async fn read_only_user_routing() {
         "read-only user should route to replica"
     );
 
-    client.send(FrontendMessage::Terminate).await.unwrap();
+    client.send(terminate()).await.unwrap();
     handle.await.unwrap().unwrap();
     primary.stop().await;
     replica.stop().await;
@@ -427,33 +438,20 @@ async fn read_write_override_rejected() {
 
     // read_only = true: should reject BEGIN READ WRITE.
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", true);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     let msgs = query_collect(&mut client, "BEGIN READ WRITE").await;
-    // Expect an ErrorResponse with SQLSTATE 25006.
-    let has_error = msgs.iter().any(|m| {
-        if let BackendMessage::ErrorResponse(fields) = m {
-            fields
-                .fields
-                .iter()
-                .any(|(k, v)| *k == b'C' && v == "25006")
-        } else {
-            false
-        }
-    });
-    assert!(has_error, "expected ErrorResponse with SQLSTATE 25006");
+    assert_eq!(tags(&msgs), "EZ");
+    assert_eq!(sqlstate(&msgs[0]), "25006");
 
     // The proxy should still be alive — send a normal query.
     let msgs = query_collect(&mut client, "SELECT 1").await;
     assert!(
-        matches!(
-            msgs.last(),
-            Some(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-        ),
+        msgs.last() == Some(&ready_for_query(Status::Idle)),
         "proxy should still be functional after rejected override"
     );
 
-    client.send(FrontendMessage::Terminate).await.unwrap();
+    client.send(terminate()).await.unwrap();
     handle.await.unwrap().unwrap();
     primary.stop().await;
     replica.stop().await;
@@ -729,19 +727,24 @@ async fn scavenger_releases_excess_above_floor() {
 // A connection between two clients
 // ---------------------------------------------------------------------------
 
+/// The backend process behind a connection.
+fn process(conn: &ServerConn) -> u32 {
+    conn.backend_key.as_ref().unwrap().body.clone().get_u32()
+}
+
 /// The backend process that serves the next client of a pool with a single connection.
-async fn next_process(pools: &Arc<PoolManager>) -> i32 {
+async fn next_process(pools: &Arc<PoolManager>) -> u32 {
     let client = test_client_guard();
     let mut guard = pools
         .checkout(&client, "testdb", "testuser", false)
         .await
         .unwrap();
-    guard.conn().backend_key.0
+    process(guard.conn())
 }
 
 /// Lets a client send `messages` and leave, and returns the backend process that serves the next
 /// client.
-async fn process_after(mode: PoolMode, messages: Vec<FrontendMessage>) -> i32 {
+async fn process_after(mode: PoolMode, messages: Vec<Frame>) -> u32 {
     let mock = MockPg::start(MockBehavior::Ok).await;
     let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
     let (client_tcp, proxy_tcp) = tcp_pair().await;
@@ -752,7 +755,7 @@ async fn process_after(mode: PoolMode, messages: Vec<FrontendMessage>) -> i32 {
         PoolMode::Session => spawn_session_forward(proxy_tcp, Arc::clone(&pools)),
     };
 
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
     for message in messages {
         client.send(message).await.unwrap();
     }
@@ -764,18 +767,10 @@ async fn process_after(mode: PoolMode, messages: Vec<FrontendMessage>) -> i32 {
     process
 }
 
-fn parse(query: &str) -> FrontendMessage {
-    FrontendMessage::Parse(halephant_core::proto::frontend::Parse {
-        name: String::new(),
-        query: query.into(),
-        param_types: vec![],
-    })
-}
-
 #[tokio::test]
 async fn a_connection_at_rest_is_reused() {
     assert_eq!(process_after(PoolMode::Session, vec![]).await, 1);
-    let batch = vec![parse("SELECT 1"), FrontendMessage::Sync];
+    let batch = vec![parse("", "SELECT 1"), sync()];
     assert_eq!(process_after(PoolMode::Transaction, batch).await, 1);
 }
 
@@ -824,7 +819,7 @@ async fn a_dropped_write_costs_its_connection() {
         .await
         .unwrap();
 
-    let message = FrontendMessage::Query("x".repeat(1 << 26));
+    let message = query(&"x".repeat(1 << 26));
     assert!(guard.conn().send(message).now_or_never().is_none());
     drop(guard);
 
@@ -859,11 +854,7 @@ async fn the_reset_reads_past_stale_replies() {
         .await
         .unwrap();
     for text in ["SELECT 'first'", "SELECT 'held 1'", "SELECT 'held 2'"] {
-        guard
-            .conn()
-            .send(FrontendMessage::Query(text.into()))
-            .await
-            .unwrap();
+        guard.conn().send(query(text)).await.unwrap();
     }
     while !guard.conn().at_rest() {
         guard.conn().next().await.unwrap();
@@ -875,25 +866,22 @@ async fn the_reset_reads_past_stale_replies() {
         .checkout(&client, "testdb", "testuser", false)
         .await
         .unwrap();
-    assert_eq!(guard.conn().backend_key.0, 1);
+    assert_eq!(process(guard.conn()), 1);
     assert_eq!(guard.conn().statements.next_parse_reply(), Reply::Forward);
-    guard
-        .conn()
-        .send(FrontendMessage::Query("SELECT 'own'".into()))
-        .await
-        .unwrap();
+    guard.conn().send(query("SELECT 'own'")).await.unwrap();
     let row = loop {
-        if let Some(BackendMessage::DataRow(row)) = guard.conn().next().await.unwrap() {
-            break row;
+        let frame = guard.conn().next().await.unwrap().unwrap();
+        if frame.tag == DATA_ROW {
+            break backend::values(&frame).unwrap();
         }
     };
-    assert_eq!(row, [Some(b"own".to_vec())]);
+    assert_eq!(row, [Some("own".into())]);
     mock.stop().await;
 }
 
 /// How long the reset of a connection takes on the paused clock, and the backend process that
 /// serves the next client.
-async fn after_reset(behavior: MockBehavior) -> (std::time::Duration, i32) {
+async fn after_reset(behavior: MockBehavior) -> (std::time::Duration, u32) {
     let mock = MockPg::start(behavior).await;
     let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
     next_process(&pools).await;
@@ -931,8 +919,10 @@ async fn a_silent_reset_ends_after_its_deadline() {
 
 #[tokio::test]
 async fn an_idle_connection_with_bytes_is_dead() {
-    let mock = MockPg::start(MockBehavior::AfterReady(BackendMessage::ErrorResponse(
-        message_fields("terminating connection due to idle-session timeout"),
+    let mock = MockPg::start(MockBehavior::AfterReady(backend::error(
+        "FATAL",
+        "57P05",
+        "terminating connection due to idle-session timeout",
     )))
     .await;
     let (pools, _config) = setup_pool_with_config(test_config_alias(&mock.addr(), 1), &mock);
@@ -945,7 +935,7 @@ async fn an_idle_connection_with_bytes_is_dead() {
         .checkout(&test_client_guard(), "testdb", "app", false)
         .await
         .unwrap();
-    assert_eq!(guard.conn().backend_key.0, 3);
+    assert_eq!(process(guard.conn()), 3);
     drop(guard);
     mock.stop().await;
 }
@@ -956,7 +946,7 @@ async fn sql_level_statements_end_with_their_client() {
     let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
     let (client_tcp, proxy_tcp) = tcp_pair().await;
     let forward = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     extended_query(&mut client, "", "SELECT 1").await;
     query_collect(&mut client, "PREPARE p AS SELECT 1").await;
@@ -1914,17 +1904,17 @@ async fn upstream_shutdown_error_is_a_connect_failure() {
     mock.stop().await;
 }
 
-/// The fields of a notice or an error that carries only its message.
-fn message_fields(message: &str) -> NoticeFields {
-    NoticeFields {
-        fields: vec![(b'M', message.into())],
+fn notice(message: &str) -> Frame {
+    Frame {
+        tag: NOTICE_RESPONSE,
+        ..backend::error("NOTICE", "00000", message)
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_skips_a_startup_notice() {
-    let mock = MockPg::start(MockBehavior::BeforeReady(BackendMessage::NoticeResponse(
-        message_fields("role password will expire soon"),
+    let mock = MockPg::start(MockBehavior::BeforeReady(notice(
+        "role password will expire soon",
     )))
     .await;
     let (pools, _config) = setup_pool(&mock);
@@ -1943,8 +1933,10 @@ async fn connect_skips_a_startup_notice() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_fails_on_a_startup_error() {
-    let mock = MockPg::start(MockBehavior::BeforeReady(BackendMessage::ErrorResponse(
-        message_fields("database is not accepting connections"),
+    let mock = MockPg::start(MockBehavior::BeforeReady(backend::error(
+        "FATAL",
+        "57P03",
+        "database is not accepting connections",
     )))
     .await;
     let (pools, _config) = setup_pool(&mock);
@@ -1965,13 +1957,13 @@ async fn connect_fails_on_a_startup_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_query_skips_a_startup_notice() {
-    let mock = MockPg::start(MockBehavior::BeforeReady(BackendMessage::NoticeResponse(
-        message_fields("role password will expire soon"),
+    let mock = MockPg::start(MockBehavior::BeforeReady(notice(
+        "role password will expire soon",
     )))
     .await;
     let config = test_config(&mock.addr());
     let (_client_tcp, proxy_tcp) = tcp_pair().await;
-    let mut proxy_client = Framed::new(proxy_tcp, FrontendCodec::post_startup());
+    let mut proxy_client = Framed::new(proxy_tcp, Codec::REGULAR);
 
     let result = Authenticator::new()
         .authenticate(
@@ -2126,53 +2118,13 @@ async fn deallocate_named_is_intercepted() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     // Seed the client-side prepared-statement mapping by sending a
     // Parse/Bind/Execute/Sync batch. The actual content of the Parse
     // doesn't matter — we just need `my_stmt` to exist in
     // ClientPrepared so the DEALLOCATE has something to release.
-    client
-        .send(FrontendMessage::Parse(
-            halephant_core::proto::frontend::Parse {
-                name: "my_stmt".into(),
-                query: "SELECT 1".into(),
-                param_types: vec![],
-            },
-        ))
-        .await
-        .unwrap();
-    client
-        .send(FrontendMessage::Bind(
-            halephant_core::proto::frontend::Bind {
-                portal: String::new(),
-                statement: "my_stmt".into(),
-                param_formats: vec![],
-                params: vec![],
-                result_formats: vec![],
-            },
-        ))
-        .await
-        .unwrap();
-    client
-        .send(FrontendMessage::Execute(
-            halephant_core::proto::frontend::Execute {
-                portal: String::new(),
-                max_rows: 0,
-            },
-        ))
-        .await
-        .unwrap();
-    client.send(FrontendMessage::Sync).await.unwrap();
-
-    // Drain the extended-protocol responses up to ReadyForQuery so
-    // the connection is idle before we issue the DEALLOCATE query.
-    loop {
-        let msg = client.next().await.unwrap().unwrap();
-        if matches!(msg, BackendMessage::ReadyForQuery(_)) {
-            break;
-        }
-    }
+    extended_query(&mut client, "my_stmt", "SELECT 1").await;
 
     // Now send the DEALLOCATE. If the intercept works, halephant
     // synthesises the response without forwarding. If it doesn't,
@@ -2181,17 +2133,11 @@ async fn deallocate_named_is_intercepted() {
     // exist" because the server only knows `_hp_<hash>`.
     let msgs = query_collect(&mut client, "DEALLOCATE my_stmt").await;
     assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            BackendMessage::CommandComplete(tag) if tag == "DEALLOCATE"
-        )),
+        msgs.contains(&command_complete("DEALLOCATE")),
         "expected CommandComplete(\"DEALLOCATE\") in response: {msgs:?}"
     );
     assert!(
-        matches!(
-            msgs.last(),
-            Some(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-        ),
+        msgs.last() == Some(&ready_for_query(Status::Idle)),
         "expected ReadyForQuery(Idle) as final message: {msgs:?}"
     );
 
@@ -2220,59 +2166,18 @@ async fn deallocate_all_is_intercepted() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     // Register two prepared statements so `release_all` has
     // something to drain.
     for name in ["stmt_a", "stmt_b"] {
-        client
-            .send(FrontendMessage::Parse(
-                halephant_core::proto::frontend::Parse {
-                    name: name.into(),
-                    query: format!("SELECT {name}"),
-                    param_types: vec![],
-                },
-            ))
-            .await
-            .unwrap();
-        client
-            .send(FrontendMessage::Bind(
-                halephant_core::proto::frontend::Bind {
-                    portal: String::new(),
-                    statement: name.into(),
-                    param_formats: vec![],
-                    params: vec![],
-                    result_formats: vec![],
-                },
-            ))
-            .await
-            .unwrap();
-        client
-            .send(FrontendMessage::Execute(
-                halephant_core::proto::frontend::Execute {
-                    portal: String::new(),
-                    max_rows: 0,
-                },
-            ))
-            .await
-            .unwrap();
-        client.send(FrontendMessage::Sync).await.unwrap();
-
-        loop {
-            let msg = client.next().await.unwrap().unwrap();
-            if matches!(msg, BackendMessage::ReadyForQuery(_)) {
-                break;
-            }
-        }
+        extended_query(&mut client, name, &format!("SELECT {name}")).await;
     }
 
     // DEALLOCATE ALL — absorbed by the intercept.
     let msgs = query_collect(&mut client, "DEALLOCATE ALL").await;
     assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            BackendMessage::CommandComplete(tag) if tag == "DEALLOCATE"
-        )),
+        msgs.contains(&command_complete("DEALLOCATE")),
         "expected CommandComplete(\"DEALLOCATE\") in response: {msgs:?}"
     );
 
@@ -2294,69 +2199,33 @@ async fn deallocate_all_is_intercepted() {
 // ---------------------------------------------------------------------------
 
 /// Helper: send Parse + Bind + Execute + Sync and drain until ReadyForQuery.
-async fn extended_query(client: &mut Framed<TcpStream, BackendCodec>, name: &str, query: &str) {
-    client
-        .send(FrontendMessage::Parse(
-            halephant_core::proto::frontend::Parse {
-                name: name.into(),
-                query: query.into(),
-                param_types: vec![],
-            },
-        ))
-        .await
-        .unwrap();
-    client
-        .send(FrontendMessage::Bind(
-            halephant_core::proto::frontend::Bind {
-                portal: String::new(),
-                statement: name.into(),
-                param_formats: vec![],
-                params: vec![],
-                result_formats: vec![],
-            },
-        ))
-        .await
-        .unwrap();
-    client
-        .send(FrontendMessage::Execute(
-            halephant_core::proto::frontend::Execute {
-                portal: String::new(),
-                max_rows: 0,
-            },
-        ))
-        .await
-        .unwrap();
-    client.send(FrontendMessage::Sync).await.unwrap();
-
-    loop {
-        let msg = client.next().await.unwrap().unwrap();
-        if matches!(msg, BackendMessage::ReadyForQuery(_)) {
-            break;
-        }
-    }
+async fn extended_query(client: &mut Framed<TcpStream, Codec>, name: &str, query: &str) {
+    feed_extended_batch(client, name, query).await;
+    SinkExt::flush(client).await.unwrap();
+    collect_until_ready(client).await;
 }
 
 /// When a client disconnects, `PreparedGuard::drop` releases all
 /// refcounts. With a single client, the store should be empty after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_disconnect_releases_all_prepared() {
-    use halephant_core::proxy::prepared::canonical_for_test;
+    use halephant_core::proxy::prepared::canonical_name;
 
     let mock = MockPg::start(MockBehavior::Ok).await;
     let (pools, _config) = setup_pool(&mock);
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     extended_query(&mut client, "s1", "SELECT 1").await;
     extended_query(&mut client, "s2", "SELECT 2").await;
     extended_query(&mut client, "", "SELECT 3").await;
 
     // Store should have entries while the client is alive.
-    let c1 = canonical_for_test("SELECT 1", &[]);
-    let c2 = canonical_for_test("SELECT 2", &[]);
-    let c3 = canonical_for_test("SELECT 3", &[]);
+    let c1 = canonical_name(b"", b"SELECT 1", b"\0\0");
+    let c2 = canonical_name(b"", b"SELECT 2", b"\0\0");
+    let c3 = canonical_name(b"", b"SELECT 3", b"\0\0");
     assert!(pools.has_prepared(&c1), "SELECT 1 should be in store");
     assert!(pools.has_prepared(&c2), "SELECT 2 should be in store");
     assert!(pools.has_prepared(&c3), "SELECT 3 should be in store");
@@ -2673,56 +2542,14 @@ async fn read_only_user_does_not_fall_back_to_primary() {
 
 /// Feed a full extended-protocol batch (`Parse`/`Bind`/`Execute`/`Sync`)
 /// without flushing, so several batches can be pipelined into one flush.
-async fn feed_extended_batch(
-    client: &mut Framed<TcpStream, BackendCodec>,
-    name: &str,
-    query: &str,
-) {
+async fn feed_extended_batch(client: &mut Framed<TcpStream, Codec>, name: &str, query: &str) {
+    client.feed(parse(name, query)).await.unwrap();
     client
-        .feed(FrontendMessage::Parse(
-            halephant_core::proto::frontend::Parse {
-                name: name.into(),
-                query: query.into(),
-                param_types: vec![],
-            },
-        ))
+        .feed(frontend::bind(b"", name.as_bytes(), &[0; 6]))
         .await
         .unwrap();
-    client
-        .feed(FrontendMessage::Bind(
-            halephant_core::proto::frontend::Bind {
-                portal: String::new(),
-                statement: name.into(),
-                param_formats: vec![],
-                params: vec![],
-                result_formats: vec![],
-            },
-        ))
-        .await
-        .unwrap();
-    client
-        .feed(FrontendMessage::Execute(
-            halephant_core::proto::frontend::Execute {
-                portal: String::new(),
-                max_rows: 0,
-            },
-        ))
-        .await
-        .unwrap();
-    client.feed(FrontendMessage::Sync).await.unwrap();
-}
-
-/// Collect responses until (and including) the next `ReadyForQuery`.
-async fn collect_until_ready(client: &mut Framed<TcpStream, BackendCodec>) -> Vec<BackendMessage> {
-    let mut msgs = Vec::new();
-    loop {
-        let msg = client.next().await.unwrap().unwrap();
-        let done = matches!(msg, BackendMessage::ReadyForQuery(_));
-        msgs.push(msg);
-        if done {
-            return msgs;
-        }
-    }
+    client.feed(frontend::execute(b"")).await.unwrap();
+    client.feed(sync()).await.unwrap();
 }
 
 /// Poll until the pool holds at least `want` idle connections, proving the
@@ -2750,26 +2577,15 @@ async fn deallocate_via_parse_is_forwarded_not_intercepted() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     feed_extended_batch(&mut client, "d1", "DEALLOCATE ALL").await;
     SinkExt::flush(&mut client).await.unwrap();
     let msgs = collect_until_ready(&mut client).await;
 
+    assert_eq!(tags(&msgs), "12CZ");
     assert!(
-        msgs.iter()
-            .any(|m| matches!(m, BackendMessage::ParseComplete)),
-        "the DEALLOCATE Parse must draw a ParseComplete: {msgs:?}"
-    );
-    assert!(
-        msgs.iter()
-            .any(|m| matches!(m, BackendMessage::BindComplete)),
-        "the batch must complete through the backend: {msgs:?}"
-    );
-    assert!(
-        !msgs
-            .iter()
-            .any(|m| matches!(m, BackendMessage::CommandComplete(tag) if tag == "DEALLOCATE")),
+        !msgs.contains(&command_complete("DEALLOCATE")),
         "extended-protocol DEALLOCATE must not draw the synthetic simple-query response: {msgs:?}"
     );
     assert_eq!(
@@ -2778,7 +2594,7 @@ async fn deallocate_via_parse_is_forwarded_not_intercepted() {
         "the DEALLOCATE Parse must reach the backend"
     );
 
-    client.send(FrontendMessage::Terminate).await.unwrap();
+    client.send(terminate()).await.unwrap();
     handle.await.unwrap().unwrap();
     mock.stop().await;
 }
@@ -2795,16 +2611,13 @@ async fn pin_mode_listen_pins_connection_until_unlisten_star() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     // LISTEN as the first message of a checkout pins immediately, and pin
     // mode forwards it to the backend (no interception).
     let msgs = query_collect(&mut client, "LISTEN pinchan").await;
     assert!(
-        matches!(
-            msgs.last(),
-            Some(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-        ),
+        msgs.last() == Some(&ready_for_query(Status::Idle)),
         "LISTEN should complete with ReadyForQuery(Idle): {msgs:?}"
     );
     assert!(
@@ -2828,15 +2641,11 @@ async fn pin_mode_listen_pins_connection_until_unlisten_star() {
     // that only applies before the first ReadyForQuery.
     let msgs = query_collect(&mut client, "DEALLOCATE bogus").await;
     assert!(
-        msgs.iter()
-            .any(|m| matches!(m, BackendMessage::CommandComplete(tag) if tag == "DEALLOCATE")),
+        msgs.contains(&command_complete("DEALLOCATE")),
         "DEALLOCATE must be intercepted with a synthetic response: {msgs:?}"
     );
     assert!(
-        matches!(
-            msgs.last(),
-            Some(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-        ),
+        msgs.last() == Some(&ready_for_query(Status::Idle)),
         "the synthetic status must mirror the last server status: {msgs:?}"
     );
     assert!(
@@ -2857,7 +2666,7 @@ async fn pin_mode_listen_pins_connection_until_unlisten_star() {
         .expect("released connection must be checkoutable after UNLISTEN *");
     drop(guard);
 
-    client.send(FrontendMessage::Terminate).await.unwrap();
+    client.send(terminate()).await.unwrap();
     handle.await.unwrap().unwrap();
     mock.stop().await;
 }
@@ -2872,7 +2681,7 @@ async fn pin_mode_listen_via_parse_pins_connection() {
     let (client_tcp, proxy_tcp) = tcp_pair().await;
 
     let handle = spawn_tx_forward(proxy_tcp, Arc::clone(&pools), "testdb", "testuser", false);
-    let mut client = Framed::new(client_tcp, BackendCodec::new());
+    let mut client = Framed::new(client_tcp, Codec::REGULAR);
 
     extended_query(&mut client, "l1", "LISTEN extchan").await;
 
@@ -2885,7 +2694,7 @@ async fn pin_mode_listen_via_parse_pins_connection() {
     );
 
     // Client disconnect returns the pinned connection to the pool.
-    client.send(FrontendMessage::Terminate).await.unwrap();
+    client.send(terminate()).await.unwrap();
     handle.await.unwrap().unwrap();
     wait_for_idle(&pools, 1).await;
     mock.stop().await;

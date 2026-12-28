@@ -16,9 +16,8 @@ use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 use tracing::warn;
 
-use crate::proto::backend::{BackendMessage, NoticeFields};
-use crate::proto::codec::FrontendCodec;
-use crate::proto::types::TransactionStatus;
+use crate::proto::backend::{self, Status};
+use crate::proto::frame::Codec;
 
 /// Send a FATAL `ErrorResponse` frame. Used when the connection is
 /// closing anyway — the caller typically bails immediately after.
@@ -26,18 +25,8 @@ use crate::proto::types::TransactionStatus;
 /// Errors during send are logged but not propagated: if we couldn't
 /// deliver the error frame, the socket is already gone and there's
 /// nothing useful the caller could do with a send error.
-pub async fn send_fatal(
-    client: &mut Framed<TcpStream, FrontendCodec>,
-    sqlstate: &str,
-    message: &str,
-) {
-    let frame = BackendMessage::ErrorResponse(NoticeFields {
-        fields: vec![
-            (b'S', "FATAL".into()),
-            (b'C', sqlstate.into()),
-            (b'M', message.into()),
-        ],
-    });
+pub async fn send_fatal(client: &mut Framed<TcpStream, Codec>, sqlstate: &str, message: &str) {
+    let frame = backend::error("FATAL", sqlstate, message);
     if let Err(e) = client.send(frame).await {
         warn!(%e, sqlstate, "failed to send FATAL error response to client");
     }
@@ -52,20 +41,14 @@ pub async fn send_fatal(
 /// at the call site — same rule as
 /// [`super::synthetic::send_synthetic_ok`].
 pub async fn send_error(
-    client: &mut Framed<TcpStream, FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     sqlstate: &str,
     message: &str,
-    status: TransactionStatus,
+    status: Status,
 ) -> anyhow::Result<()> {
     client
-        .feed(BackendMessage::ErrorResponse(NoticeFields {
-            fields: vec![
-                (b'S', "ERROR".into()),
-                (b'C', sqlstate.into()),
-                (b'M', message.into()),
-            ],
-        }))
+        .feed(backend::error("ERROR", sqlstate, message))
         .await?;
-    client.send(BackendMessage::ReadyForQuery(status)).await?;
+    client.send(backend::ready_for_query(status)).await?;
     Ok(())
 }

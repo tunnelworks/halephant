@@ -13,15 +13,16 @@
 //!
 //! Symmetric with [`super::client`] but inverted along the wire.
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tinyscram::ServerSession;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
 use crate::errors;
-use crate::proto::backend::BackendMessage;
-use crate::proto::codec::FrontendCodec;
-use crate::proto::frontend::FrontendMessage;
+use crate::proto::backend::{self, Authentication};
+use crate::proto::frame::Codec;
+use crate::proto::frontend;
 
 use super::verifier::ScramVerifier;
 
@@ -35,32 +36,21 @@ use super::verifier::ScramVerifier;
 /// is pure protocol plumbing — no tracing events, no knowledge of `Config`, no
 /// logging.
 pub async fn authenticate(
-    client: &mut Framed<TcpStream, FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     verifier: ScramVerifier,
 ) -> Result<(), errors::AuthError> {
     let mut scram = ServerSession::new(verifier);
 
     // Step 1: Send AuthenticationSASL to request SCRAM-SHA-256.
     client
-        .send(BackendMessage::AuthenticationSasl {
-            mechanisms: vec!["SCRAM-SHA-256".into()],
-        })
+        .send(backend::authentication(
+            Authentication::SASL,
+            b"SCRAM-SHA-256\0\0",
+        ))
         .await?;
 
     // Step 2: Read client's SASLInitialResponse.
-    let initial_data = match client.next().await.transpose()? {
-        Some(FrontendMessage::PasswordMessage(data)) => data,
-        Some(other) => {
-            return Err(errors::AuthError::Protocol(format!(
-                "expected SASLInitialResponse, got {other:?}"
-            )));
-        }
-        None => {
-            return Err(errors::AuthError::Protocol(
-                "client disconnected during SASL".into(),
-            ));
-        }
-    };
+    let initial_data = next_response(client).await?;
 
     let (mechanism, client_first) = parse_sasl_initial_response(&initial_data)?;
     if mechanism != "SCRAM-SHA-256" {
@@ -72,34 +62,46 @@ pub async fn authenticate(
     // Step 3: Process client-first, send server-first via AuthenticationSASLContinue.
     let server_first = scram.handle_client_first(client_first).map_err(map_scram)?;
     client
-        .send(BackendMessage::AuthenticationSaslContinue { data: server_first })
+        .send(backend::authentication(
+            Authentication::SASL_CONTINUE,
+            &server_first,
+        ))
         .await?;
 
     // Step 4: Read client's SASLResponse (client-final-message).
-    let final_data = match client.next().await.transpose()? {
-        Some(FrontendMessage::PasswordMessage(data)) => data,
-        Some(other) => {
-            return Err(errors::AuthError::Protocol(format!(
-                "expected SASLResponse, got {other:?}"
-            )));
-        }
-        None => {
-            return Err(errors::AuthError::Protocol(
-                "client disconnected during SASL".into(),
-            ));
-        }
-    };
+    let final_data = next_response(client).await?;
 
     // Step 5: Verify client proof.
     let server_final = scram.handle_client_final(&final_data).map_err(map_scram)?;
 
     // Step 6: Send server-final via AuthenticationSASLFinal, then AuthenticationOk.
     client
-        .feed(BackendMessage::AuthenticationSaslFinal { data: server_final })
+        .feed(backend::authentication(
+            Authentication::SASL_FINAL,
+            &server_final,
+        ))
         .await?;
-    client.send(BackendMessage::AuthenticationOk).await?;
+    client
+        .send(backend::authentication(Authentication::OK, b""))
+        .await?;
 
     Ok(())
+}
+
+/// Reads the next answer of the client.
+async fn next_response(client: &mut Framed<TcpStream, Codec>) -> Result<Bytes, errors::AuthError> {
+    let frame = client
+        .next()
+        .await
+        .transpose()?
+        .ok_or_else(|| errors::AuthError::Protocol("client disconnected during SASL".into()))?;
+    if frame.tag != frontend::PASSWORD {
+        return Err(errors::AuthError::Protocol(format!(
+            "expected a SASL response, got a message of type {:?}",
+            char::from(frame.tag)
+        )));
+    }
+    Ok(frame.body)
 }
 
 /// Parse the payload of a PasswordMessage that carries a SASLInitialResponse.

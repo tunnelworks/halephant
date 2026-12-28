@@ -7,9 +7,8 @@ use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
 use crate::connections::server::ServerConn;
-use crate::proto::backend::BackendMessage;
-use crate::proto::codec::FrontendCodec;
-use crate::proto::types::TransactionStatus;
+use crate::proto::backend::{self, Status};
+use crate::proto::frame::Codec;
 
 /// Send post-authentication startup messages to the client: every
 /// `ParameterStatus` value that the upstream reported last, followed by
@@ -18,25 +17,12 @@ use crate::proto::types::TransactionStatus;
 /// This is the last step of the `proxy.setup` span — after this
 /// returns, the client is fully connected and may send queries.
 pub async fn send_post_auth_startup(
-    client: &mut Framed<TcpStream, FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     server: &ServerConn,
 ) -> anyhow::Result<()> {
-    for (name, value) in server.params.iter() {
-        client
-            .feed(BackendMessage::ParameterStatus {
-                name: name.clone(),
-                value: value.clone(),
-            })
-            .await?;
+    for frame in server.params.values().chain(&server.backend_key) {
+        client.feed(frame.clone()).await?;
     }
-    client
-        .feed(BackendMessage::BackendKeyData {
-            process_id: server.backend_key.0,
-            secret_key: server.backend_key.1,
-        })
-        .await?;
-    client
-        .send(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-        .await?;
+    client.send(backend::ready_for_query(Status::Idle)).await?;
     Ok(())
 }

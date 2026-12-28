@@ -1,9 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 
+use bytes::Bytes;
 use tracing::{field, info_span};
 
 use crate::config::otel::QueryText;
-use crate::proto::frontend::FrontendMessage;
+use crate::errors::ProtocolError;
+use crate::proto::frame::Frame;
+use crate::proto::frontend::{self, Bind, Parse};
 
 /// Tracks in-flight statement spans within a transaction. Each `Execute` or
 /// `Query` message creates a span that is closed when the corresponding
@@ -12,9 +15,9 @@ pub(crate) struct StatementTracker {
     mode: QueryText,
     /// Query text keyed by statement name. The unnamed statement uses an empty
     /// string as the key.
-    statements: HashMap<String, String>,
+    statements: HashMap<Vec<u8>, Bytes>,
     /// Query text keyed by portal name, populated on `Bind`.
-    portals: HashMap<String, String>,
+    portals: HashMap<Vec<u8>, Bytes>,
     /// FIFO queue of spans awaiting their `CommandComplete`.
     pending: VecDeque<tracing::Span>,
 }
@@ -36,39 +39,49 @@ impl StatementTracker {
     /// It should return the query text for the given statement name, or `None`.
     pub(crate) fn on_client_msg(
         &mut self,
-        msg: &FrontendMessage,
-        resolve_query: impl FnOnce(&str) -> Option<String>,
-    ) {
-        match msg {
-            FrontendMessage::Query(sql) => {
+        msg: &Frame,
+        resolve_query: impl FnOnce(&[u8]) -> Option<Bytes>,
+    ) -> Result<(), ProtocolError> {
+        match msg.tag {
+            frontend::QUERY => {
                 let span = self.new_statement_span();
-                record_query_attrs(&span, sql, false, self.mode);
+                record_query_attrs(&span, &frontend::text(msg)?, false, self.mode);
                 self.pending.push_back(span);
             }
-            FrontendMessage::Parse(parse) if !parse.query.is_empty() => {
-                self.statements
-                    .insert(parse.name.clone(), parse.query.clone());
-            }
-            FrontendMessage::Bind(bind) => {
-                let query = self.statements.get(&bind.statement).cloned().or_else(|| {
-                    if bind.statement.is_empty() {
-                        return None;
-                    }
-                    resolve_query(&bind.statement)
-                });
-                if let Some(q) = query {
-                    self.portals.insert(bind.portal.clone(), q);
+            frontend::PARSE => {
+                let parse = Parse::read(msg)?;
+                if !parse.query.is_empty() {
+                    // A copy, because a slice keeps the whole read buffer alive.
+                    let query = Bytes::copy_from_slice(&parse.query);
+                    self.statements.insert(parse.name.to_vec(), query);
                 }
             }
-            FrontendMessage::Execute(exec) => {
+            frontend::BIND => {
+                let bind = Bind::read(msg)?;
+                let query = self
+                    .statements
+                    .get(&bind.statement[..])
+                    .cloned()
+                    .or_else(|| {
+                        if bind.statement.is_empty() {
+                            return None;
+                        }
+                        resolve_query(&bind.statement)
+                    });
+                if let Some(q) = query {
+                    self.portals.insert(bind.portal.to_vec(), q);
+                }
+            }
+            frontend::EXECUTE => {
                 let span = self.new_statement_span();
-                if let Some(query) = self.portals.get(&exec.portal) {
+                if let Some(query) = self.portals.get(&frontend::portal(msg)?[..]) {
                     record_query_attrs(&span, query, true, self.mode);
                 }
                 self.pending.push_back(span);
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Create a new statement span and briefly enter it so the OTel layer
@@ -89,7 +102,7 @@ impl StatementTracker {
     }
 
     /// Close the oldest pending statement span on `CommandComplete`.
-    pub(crate) fn on_command_complete(&mut self, _tag: &str) {
+    pub(crate) fn on_command_complete(&mut self) {
         // Dropping the span records its end time and exports it.
         if let Some(span) = self.pending.pop_front() {
             span.record("otel.status_code", "OK");
@@ -112,7 +125,8 @@ impl StatementTracker {
 }
 
 /// Record `db.query.summary` and (optionally) `db.query.text` on a span.
-fn record_query_attrs(span: &tracing::Span, query: &str, is_parameterized: bool, mode: QueryText) {
+fn record_query_attrs(span: &tracing::Span, query: &[u8], is_parameterized: bool, mode: QueryText) {
+    let query = &*String::from_utf8_lossy(query);
     let summary = summary(query);
     if !summary.is_empty() {
         span.record("db.query.summary", summary);

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
@@ -16,10 +17,13 @@ use crate::clients::{ClientGuard, ClientState};
 use crate::config::cluster::pool::ListenMode;
 use crate::config::otel::QueryText;
 use crate::connections::server::{Reply, ServerConn};
+use crate::errors::ProtocolError;
 use crate::listener::ClientNotifications;
 use crate::o11y;
 use crate::pool::PoolManager;
-use crate::proto;
+use crate::proto::backend::{self, Fields, Status};
+use crate::proto::frame::{Codec, Frame};
+use crate::proto::frontend::{self, Parse};
 use crate::proxy::intercept::{
     handle_close_intercept, handle_deallocate_intercept, handle_listen_intercept,
 };
@@ -49,7 +53,7 @@ enum Release {
 /// (forwarding a transaction).
 #[allow(clippy::too_many_arguments)]
 pub async fn forward(
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     pools: &Arc<PoolManager>,
     client_guard: &ClientGuard,
     notifications: &mut Option<ClientNotifications>,
@@ -80,7 +84,7 @@ pub async fn forward(
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_loop(
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     pools: &Arc<PoolManager>,
     client_guard: &ClientGuard,
     notifications: &mut Option<ClientNotifications>,
@@ -96,7 +100,7 @@ async fn forward_loop(
         let (first_msg, first_stmt) = loop {
             tokio::select! {
                 msg = client.next() => match msg.transpose()? {
-                    Some(proto::frontend::FrontendMessage::Terminate) => {
+                    Some(msg) if msg.tag == frontend::TERMINATE => {
                         trace!("client sent Terminate (idle)");
                         return Ok(());
                     }
@@ -104,21 +108,20 @@ async fn forward_loop(
                         // Classify the SQL body once — every intercept and
                         // routing decision on this message reads this
                         // single classification.
-                        let stmt = classify(&msg);
+                        let stmt = classify(&msg)?;
                         // Interceptors act only on simple-protocol Query
                         // statements: a Parse-carried statement is being
                         // prepared, not executed, and a synthetic
                         // simple-query response would desynchronize the
                         // extended-protocol reply stream.
-                        let simple_query =
-                            matches!(msg, proto::frontend::FrontendMessage::Query(_));
+                        let simple_query = msg.tag == frontend::QUERY;
 
                         // We're in the outer idle loop with no server
                         // connection checked out — by definition the
                         // session has no active transaction, so any
                         // synthetic intercept response advertises
                         // `Idle` to the client.
-                        let idle = proto::types::TransactionStatus::Idle;
+                        let idle = Status::Idle;
 
                         // In multiplex mode, intercept LISTEN/UNLISTEN in idle state
                         // (no server connection needed).
@@ -157,7 +160,7 @@ async fn forward_loop(
 
         // Reject read-write overrides on read-only sessions.
         if read_only && first_stmt.is_read_write_override() {
-            reject_read_write(client, proto::types::TransactionStatus::Idle).await?;
+            reject_read_write(client, Status::Idle).await?;
             continue;
         }
 
@@ -202,9 +205,9 @@ async fn forward_loop(
                 // transaction and need a fresh checkout).
                 tracker.on_client_msg(&first_msg, |name| {
                     resolve_stmt_query(name, client_prepared, pools)
-                });
+                })?;
                 // Only a simple-protocol Query executes immediately.
-                if matches!(first_msg, proto::frontend::FrontendMessage::Query(_)) {
+                if first_msg.tag == frontend::QUERY {
                     track_discard_all(&first_stmt, guard.conn());
                 }
                 // Derive the batch boundary from what actually reaches the
@@ -217,7 +220,7 @@ async fn forward_loop(
                     rewrite_outbound(first_msg, client_prepared, guard.conn(), pools, client)
                         .await?
                 {
-                    first_ends_batch = matches!(first_msg, proto::frontend::FrontendMessage::Sync);
+                    first_ends_batch = first_msg.tag == frontend::SYNC;
                     guard.conn().send(first_msg).await?;
                 }
                 debug!("transaction started");
@@ -270,7 +273,7 @@ async fn forward_loop(
 /// goes away.
 #[allow(clippy::too_many_arguments)]
 async fn forward_until_idle(
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
+    client: &mut Framed<TcpStream, Codec>,
     server: &mut ServerConn,
     notifications: &mut Option<ClientNotifications>,
     listen_mode: ListenMode,
@@ -307,13 +310,13 @@ async fn forward_until_idle(
     //   BEGIN + LISTEN), the expected post-first-message state is
     //   in-transaction. The server's eventual `ReadyForQuery` replaces
     //   the default with the real status, including `Failed`.
-    let mut last_rfq: Option<proto::types::TransactionStatus> = None;
+    let mut last_rfq: Option<Status> = None;
     let params_at_start = Arc::clone(&server.params);
 
     loop {
         tokio::select! {
             msg = client.next(), if !awaiting_ready => match msg.transpose()? {
-                Some(proto::frontend::FrontendMessage::Terminate) => {
+                Some(msg) if msg.tag == frontend::TERMINATE => {
                     trace!("client sent Terminate (in transaction)");
                     return Ok(Release::ClientDone);
                 }
@@ -321,12 +324,12 @@ async fn forward_until_idle(
                     // Classify the SQL body once — every intercept, routing,
                     // pinning, and tracking decision on this message reads
                     // this single classification.
-                    let stmt = classify(&msg);
+                    let stmt = classify(&msg)?;
                     // Interceptors act only on simple-protocol Query
                     // statements: a Parse-carried statement is being
                     // prepared, not executed, so it must reach the backend
                     // verbatim.
-                    let simple_query = matches!(msg, proto::frontend::FrontendMessage::Query(_));
+                    let simple_query = msg.tag == frontend::QUERY;
 
                     // Multiplex: intercept LISTEN/UNLISTEN even mid-transaction.
                     if simple_query
@@ -335,7 +338,7 @@ async fn forward_until_idle(
                             &stmt,
                             notifications,
                             client,
-                            last_rfq.unwrap_or(proto::types::TransactionStatus::InTransaction),
+                            last_rfq.unwrap_or(Status::InTransaction),
                         )
                         .await?
                     {
@@ -344,7 +347,7 @@ async fn forward_until_idle(
 
                     // Reject read-write overrides on read-only transactions.
                     if txn_read_only && stmt.is_read_write_override() {
-                        reject_read_write(client, proto::types::TransactionStatus::InTransaction).await?;
+                        reject_read_write(client, Status::InTransaction).await?;
                         continue;
                     }
 
@@ -360,7 +363,7 @@ async fn forward_until_idle(
                             client_prepared,
                             client,
                             pools,
-                            last_rfq.unwrap_or(proto::types::TransactionStatus::InTransaction),
+                            last_rfq.unwrap_or(Status::InTransaction),
                         )
                         .await?
                     {
@@ -385,7 +388,7 @@ async fn forward_until_idle(
                     }
 
                     // Record statement span before rewriting.
-                    tracker.on_client_msg(&msg, |name| resolve_stmt_query(name, client_prepared, pools));
+                    tracker.on_client_msg(&msg, |name| resolve_stmt_query(name, client_prepared, pools))?;
 
                     // Track DISCARD ALL (simple protocol only — a Parse-carried
                     // statement hasn't executed) and rewrite prepared statement names.
@@ -400,11 +403,8 @@ async fn forward_until_idle(
                         // is read ahead onto this backend and stranded. Inside
                         // an explicit transaction the backend is held to
                         // COMMIT, so read-ahead is safe and the gate is skipped.
-                        let in_explicit_txn = last_rfq
-                            .is_some_and(|s| s != proto::types::TransactionStatus::Idle);
-                        if matches!(msg, proto::frontend::FrontendMessage::Sync)
-                            && !in_explicit_txn
-                        {
+                        let in_explicit_txn = last_rfq.is_some_and(|s| s != Status::Idle);
+                        if msg.tag == frontend::SYNC && !in_explicit_txn {
                             awaiting_ready = true;
                         }
                         trace!(?msg, "client -> server");
@@ -414,49 +414,43 @@ async fn forward_until_idle(
                 None => return Ok(Release::ClientDone),
             },
             msg = server.next() => match msg? {
-                Some(proto::backend::BackendMessage::ReadyForQuery(status)) => {
+                Some(msg) if msg.tag == backend::READY_FOR_QUERY => {
+                    let status = Status::read(&msg)?;
                     // The batch's boundary arrived — resume reading the client.
                     awaiting_ready = false;
                     last_rfq = Some(status);
                     tracker.drain();
-                    let ends = status == proto::types::TransactionStatus::Idle && !*pinned;
+                    let ends = status == Status::Idle && !*pinned;
                     if ends {
                         // The reset takes back what the client set, and its reports stay inside.
-                        for (name, value) in params_at_start.iter() {
-                            if server.params.get(name) != Some(value) {
-                                client
-                                    .feed(proto::backend::BackendMessage::ParameterStatus {
-                                        name: name.clone(),
-                                        value: value.clone(),
-                                    })
-                                    .await?;
+                        for (name, report) in params_at_start.iter() {
+                            if server.params.get(name) != Some(report) {
+                                client.feed(report.clone()).await?;
                             }
                         }
                     }
-                    client.send(proto::backend::BackendMessage::ReadyForQuery(status)).await?;
+                    client.send(msg).await?;
                     if ends {
                         return Ok(Release::Idle);
                     }
                 }
-                Some(proto::backend::BackendMessage::CommandComplete(ref tag)) => {
-                    tracker.on_command_complete(tag);
-                    client.send(proto::backend::BackendMessage::CommandComplete(tag.clone())).await?;
+                Some(msg)
+                    if matches!(msg.tag, backend::COMMAND_COMPLETE | backend::EMPTY_QUERY_RESPONSE) =>
+                {
+                    tracker.on_command_complete();
+                    client.send(msg).await?;
                 }
-                Some(proto::backend::BackendMessage::EmptyQueryResponse) => {
-                    tracker.on_command_complete("");
-                    client.send(proto::backend::BackendMessage::EmptyQueryResponse).await?;
-                }
-                Some(proto::backend::BackendMessage::ErrorResponse(ref err)) => {
-                    tracker.on_error(err.message().unwrap_or("unknown"));
+                Some(msg) if msg.tag == backend::ERROR_RESPONSE => {
+                    tracker.on_error(&Fields::read(&msg).message());
                     // The error aborts the extended-protocol batch: every
                     // message after it is skipped, so any Parse halephant
                     // recorded optimistically will never be confirmed. Roll
                     // those inserts back so the pooled connection doesn't
                     // claim statements the backend never prepared.
                     server.statements.roll_back_after_error();
-                    client.send(proto::backend::BackendMessage::ErrorResponse(err.clone())).await?;
+                    client.send(msg).await?;
                 }
-                Some(proto::backend::BackendMessage::ParseComplete) => {
+                Some(msg) if msg.tag == backend::PARSE_COMPLETE => {
                     // A ParseComplete answers a Parse halephant either
                     // forwarded for the client (deliver it) or injected to
                     // re-prepare on the client's behalf (swallow it). The
@@ -464,19 +458,15 @@ async fn forward_until_idle(
                     // went out.
                     match server.statements.next_parse_reply() {
                         Reply::Suppress => trace!("suppressing injected ParseComplete"),
-                        Reply::Forward => {
-                            client.send(proto::backend::BackendMessage::ParseComplete).await?;
-                        }
+                        Reply::Forward => client.send(msg).await?,
                     }
                 }
-                Some(proto::backend::BackendMessage::CloseComplete) => {
+                Some(msg) if msg.tag == backend::CLOSE_COMPLETE => {
                     // Likewise for CloseComplete: forward the client's portal
                     // closes, swallow halephant's LRU-eviction closes.
                     match server.statements.next_close_reply() {
                         Reply::Suppress => trace!("suppressing injected CloseComplete"),
-                        Reply::Forward => {
-                            client.send(proto::backend::BackendMessage::CloseComplete).await?;
-                        }
+                        Reply::Forward => client.send(msg).await?,
                     }
                 }
                 Some(msg) => {
@@ -510,9 +500,7 @@ async fn forward_until_idle(
 
 /// Receive a notification from the client's subscription, or pend forever if
 /// multiplexing is not active for this client.
-async fn recv_notification(
-    notifs: &mut Option<ClientNotifications>,
-) -> Option<proto::backend::BackendMessage> {
+async fn recv_notification(notifs: &mut Option<ClientNotifications>) -> Option<Frame> {
     match notifs {
         Some(n) => n.recv().await,
         None => std::future::pending().await,
@@ -523,22 +511,23 @@ async fn recv_notification(
 /// name mapping and the global statement store. Used as the fallback for
 /// cross-transaction statement reuse.
 fn resolve_stmt_query(
-    client_name: &str,
+    client_name: &[u8],
     client_prepared: &ClientPrepared,
     pools: &PoolManager,
-) -> Option<String> {
+) -> Option<Bytes> {
     let canon = client_prepared.resolve(client_name)?;
     let store = pools.stmt_store.lock();
-    store.get(canon).map(|parse| parse.query.clone())
+    Some(Parse::read(store.get(canon)?).ok()?.query)
 }
 
 /// Parse the SQL body of a client message, if any.
-fn classify(msg: &proto::frontend::FrontendMessage) -> sql::Statement {
-    match msg {
-        proto::frontend::FrontendMessage::Query(q) => sql::parse(q),
-        proto::frontend::FrontendMessage::Parse(p) => sql::parse(&p.query),
-        _ => sql::Statement::Other,
-    }
+fn classify(msg: &Frame) -> Result<sql::Statement, ProtocolError> {
+    let text = match msg.tag {
+        frontend::QUERY => frontend::text(msg)?,
+        frontend::PARSE => Parse::read(msg)?.query,
+        _ => return Ok(sql::Statement::Other),
+    };
+    Ok(sql::parse(&String::from_utf8_lossy(&text)))
 }
 
 /// Check if a statement is a `BEGIN READ ONLY` (or `START TRANSACTION READ ONLY`).
@@ -558,8 +547,8 @@ fn is_read_only_begin(stmt: &sql::Statement) -> bool {
 /// [`crate::messages::error::send_error`] that hardcodes the
 /// SQLSTATE and message for this specific rejection.
 async fn reject_read_write(
-    client: &mut Framed<TcpStream, proto::codec::FrontendCodec>,
-    status: proto::types::TransactionStatus,
+    client: &mut Framed<TcpStream, Codec>,
+    status: Status,
 ) -> anyhow::Result<()> {
     crate::messages::error::send_error(
         client,

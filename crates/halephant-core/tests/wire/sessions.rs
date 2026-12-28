@@ -1,7 +1,9 @@
 //! The login of a client, and what it leaves behind.
 
 use futures_util::future::join_all;
-use postgres_protocol::message::backend::{PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG};
+use postgres_protocol::message::backend::{
+    AUTHENTICATION_TAG, PARAMETER_STATUS_TAG, READY_FOR_QUERY_TAG,
+};
 
 use crate::client::{Client, Reply, transcript, values};
 use crate::compare::{canary, compare};
@@ -21,6 +23,28 @@ async fn the_replies_to_a_login() {
         replies
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn a_startup_parameter_that_is_no_utf8() {
+    let proxy = Proxy::start().await;
+    for target in [primary(), proxy.pool("transaction")] {
+        let body = [
+            &b"\0\x03\0\0user\0postgres\0database\0"[..],
+            target.database.as_bytes(),
+            b"\0application_name\0caf\xe9\0\0",
+        ];
+        let mut packet = frame(0, &body.concat());
+        // The first packet has no type byte.
+        packet.remove(0);
+
+        let mut client = Client::connect(&target).await;
+        client.send([packet]).await;
+        let replies = client.until(AUTHENTICATION_TAG).await;
+        let last = replies.last().and_then(Reply::tag);
+        assert_eq!(last, Some(AUTHENTICATION_TAG), "{}", transcript(&replies));
+    }
 }
 
 #[tokio::test]
