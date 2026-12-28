@@ -11,5 +11,6 @@ pub mod o11y;
 pub mod pool;
 pub mod proto;
 pub mod proxy;
+pub mod serve;
 pub mod sql;
 pub mod topology;

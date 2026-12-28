@@ -1,5 +1,4 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,20 +7,16 @@ use arc_swap::ArcSwap;
 use clap::Parser;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::WithExportConfig;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use halephant_core::auth::Authenticator;
-use halephant_core::clients;
+use halephant_core::auth::pgpass::Pgpass;
 use halephant_core::config::Config;
-use halephant_core::listener::ListenerManager;
-use halephant_core::pool::PoolManager;
-use halephant_core::proxy;
-use halephant_core::topology::TopologyManager;
+use halephant_core::serve::Halephant;
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -203,55 +198,17 @@ async fn run(config: Config, config_path: &Path) -> anyhow::Result<()> {
                 PathBuf::from,
             )
         });
-        Arc::new(halephant_core::auth::pgpass::Pgpass::load(&path))
+        Pgpass::load(&path)
     };
 
-    let topology = Arc::new(TopologyManager::new(
-        Arc::clone(&config),
-        Arc::clone(&pgpass),
-    ));
-
-    // Run initial topology discovery before accepting connections so warm-up
-    // sees accurate primary/replica roles. The periodic refresh loop starts
-    // below.
-    info!("discovering cluster topology...");
-    let _ = topology.refresh().await;
-
-    let pools = Arc::new(PoolManager::new(
-        Arc::clone(&config),
-        Arc::clone(&topology),
-        Arc::clone(&pgpass),
-    ));
-    pools.warm_up().await;
-
-    // Tracks every accepted client from accept through cleanup. Shared
-    // with the admin HTTP API and the client-state metric gauge.
-    let clients = Arc::new(clients::ClientRegistry::new());
-
-    // Register pool metrics via the global meter. When OTel is disabled the
-    // global meter returns no-op instruments (zero overhead).
-    let _metrics = halephant_core::o11y::gauges::register_pool_gauges(
-        &pools,
-        Arc::clone(&config),
-        Arc::clone(&topology),
-        &clients,
-    );
-
-    // Start background topology refresh loop (drains pools on role changes).
-    let topo_loop = Arc::clone(&topology);
-    let pools_for_topo = Arc::clone(&pools);
-    tokio::spawn(async move { topo_loop.run_loop(&pools_for_topo).await });
-
-    // Start background idle connection scavenger.
-    let pools_for_scavenger = Arc::clone(&pools);
-    tokio::spawn(async move { pools_for_scavenger.run_scavenger().await });
+    let halephant = Arc::new(Halephant::start(Arc::clone(&config), pgpass).await);
 
     // Start admin HTTP API if configured.
     if let Some(addr) = config.load().admin.listen.clone() {
         let admin_config = Arc::clone(&config);
-        let admin_pools = Arc::clone(&pools);
-        let admin_topo = Arc::clone(&topology);
-        let admin_clients = Arc::clone(&clients);
+        let admin_pools = Arc::clone(&halephant.pools);
+        let admin_topo = Arc::clone(&halephant.topology);
+        let admin_clients = Arc::clone(&halephant.clients);
         tokio::spawn(async move {
             if let Err(e) = halephant_core::admin::serve(
                 &addr,
@@ -267,65 +224,23 @@ async fn run(config: Config, config_path: &Path) -> anyhow::Result<()> {
         });
     }
 
-    let listeners = Arc::new(ListenerManager::new(
-        Arc::clone(&config),
-        Arc::clone(&topology),
-        Arc::clone(&pgpass),
-    ));
-    let auth = Arc::new(Authenticator::new());
-
     // Snapshot the startup-time config for listen addresses. These
     // socket bindings happen once and cannot be rebound while the
     // process is running, so `server.listen` is in the restart-required
     // set. Other fields like `shutdown_timeout` are read from the live
     // `ArcSwap` at their point of use so hot-reloads take effect.
     let startup_cfg = config.load_full();
-    // Spawn one accept task per configured listen address and funnel
-    // accepted sockets through a shared channel. Lets the tokio
-    // scheduler race listeners fairly — an MPSC recv inside the main
-    // `select!` avoids hand-rolled polling over a runtime-sized
-    // `Vec<TcpListener>` (which would bias toward whichever listener
-    // is iterated first). Buffer is deliberately small: if the main
-    // loop falls behind, applying backpressure to the accept side is
-    // preferable to queueing sockets that would be force-closed on
-    // shutdown anyway.
-    let (accept_tx, mut accept_rx) = tokio::sync::mpsc::channel::<(TcpStream, SocketAddr)>(32);
+    let mut serving = JoinSet::new();
     for addr in &startup_cfg.server.listen {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("failed to bind to {addr}"))?;
         info!(%addr, "listening");
-        let tx = accept_tx.clone();
-        let addr = addr.clone();
-        tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, client_addr)) => {
-                        if tx.send((stream, client_addr)).await.is_err() {
-                            // Main loop dropped its receiver — shutting down.
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        // Accept failures are rare but recoverable (for
-                        // example, fd exhaustion under load). Log and
-                        // back off briefly so a sustained failure
-                        // doesn't busy-spin the task.
-                        warn!(%addr, %e, "accept failed");
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                }
-            }
-        });
+        let halephant = Arc::clone(&halephant);
+        serving.spawn(async move { halephant.serve(listener).await });
     }
-    // Drop the main thread's handle so the channel closes once every
-    // spawned accept task exits (which happens when the listener is
-    // dropped at process shutdown via task cancellation).
-    drop(accept_tx);
     info!(clusters = startup_cfg.cluster.len(), "halephant ready",);
     drop(startup_cfg);
-
-    let mut connections = JoinSet::new();
 
     // Hot-reload counter. Incremented once per SIGHUP attempt with an
     // `outcome` attribute so dashboards can alert on parse_failed /
@@ -349,41 +264,6 @@ async fn run(config: Config, config_path: &Path) -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
-            Some((client_stream, client_addr)) = accept_rx.recv() => {
-                if let Err(e) = client_stream.set_nodelay(true) {
-                    warn!(%client_addr, %e, "failed to set TCP_NODELAY, dropping client");
-                    continue;
-                }
-                // Snapshot the current config for the whole client
-                // session. A concurrent hot-reload doesn't retarget an
-                // already-connected client; their resolved database
-                // mode, `otel.query_text`, and authentication settings
-                // stay consistent for the duration of the session.
-                // New connections accepted after the swap pick up the
-                // new snapshot immediately.
-                let session_cfg = config.load_full();
-                let pools = Arc::clone(&pools);
-                let listeners = Arc::clone(&listeners);
-                let auth = Arc::clone(&auth);
-                let clients = Arc::clone(&clients);
-                connections.spawn(async move {
-                    info!(%client_addr, "accepted");
-                    if let Err(e) = proxy::frontend::forward(
-                        client_stream,
-                        client_addr,
-                        session_cfg.as_ref(),
-                        &pools,
-                        &listeners,
-                        &auth,
-                        &clients,
-                    )
-                    .await
-                    {
-                        error!(%client_addr, %e, "connection error");
-                    }
-                    info!(%client_addr, "closed");
-                });
-            }
             _ = tokio::signal::ctrl_c() => {
                 info!("received SIGINT, shutting down");
                 break;
@@ -413,8 +293,8 @@ async fn run(config: Config, config_path: &Path) -> anyhow::Result<()> {
                         // `warm_up` sees the updated cluster node list
                         // when deciding which primaries and replicas
                         // to open idle connections against.
-                        let topo = Arc::clone(&topology);
-                        let pools_for_reload = Arc::clone(&pools);
+                        let topo = Arc::clone(&halephant.topology);
+                        let pools_for_reload = Arc::clone(&halephant.pools);
                         tokio::spawn(async move {
                             let changed = topo.refresh().await;
                             for node in &changed {
@@ -443,55 +323,12 @@ async fn run(config: Config, config_path: &Path) -> anyhow::Result<()> {
                 }
             }
         }
-
-        // Reap finished tasks without blocking.
-        while connections.try_join_next().is_some() {}
     }
 
-    // Graceful shutdown.
-    // 1. Stop accepting (listeners dropped above).
-    // 2. Wake every queued waiter with a shutting-down error so tasks
-    //    blocked in `checkout()` return immediately instead of waiting
-    //    out the full `checkout_timeout`. Without this, waiters would
-    //    sit until their individual timeouts expire or the drain
-    //    deadline aborts them.
-    pools.shutdown();
-    // 3. Drain in-flight client connections with a timeout. Read the
-    //    timeout from the current config so a hot-reloaded value takes
-    //    effect on shutdown — makes `server.shutdown_timeout`
-    //    hot-reloadable even though `server.listen` is not.
-    let shutdown_timeout = config.load().server.shutdown_timeout;
-    let active = connections.len();
-    if active > 0 {
-        info!(active, timeout = ?shutdown_timeout, "shutting down, draining connections...");
-        let deadline = tokio::time::sleep(shutdown_timeout);
-        tokio::pin!(deadline);
+    serving.shutdown().await;
+    halephant.shutdown().await;
 
-        loop {
-            tokio::select! {
-                result = connections.join_next() => {
-                    if result.is_none() {
-                        break; // all done
-                    }
-                    let remaining = connections.len();
-                    if remaining > 0 {
-                        info!(remaining, "draining...");
-                    }
-                }
-                () = &mut deadline => {
-                    let remaining = connections.len();
-                    warn!(remaining, "shutdown timeout reached, dropping remaining connections");
-                    connections.abort_all();
-                    break;
-                }
-            }
-        }
-    }
-
-    // 3. Close all idle pool connections.
-    pools.drain_all();
-
-    // 4. Flush pending OTel data before exiting.
+    // Flush pending OTel data before exiting.
     if let Some(provider) = trace_provider
         && let Err(e) = provider.shutdown()
     {

@@ -48,6 +48,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
 
+  wire:
+    name: wire (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [15, 16, 17, 18, 19]
+    env:
+      POSTGRES_MAJOR: ${{ matrix.postgres }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: docker compose -f tests/compose.yml up --wait
+      - run: cargo test --test wire -- --ignored
+      - run: docker compose -f tests/compose.yml logs
+        if: failure()
+
   doc:
     name: doc
     runs-on: ubuntu-latest

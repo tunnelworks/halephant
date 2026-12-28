@@ -35,6 +35,7 @@ utoipa-scalar = { workspace = true }
 [dev-dependencies]
 hmac = { workspace = true }
 pbkdf2 = { workspace = true }
+postgres-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

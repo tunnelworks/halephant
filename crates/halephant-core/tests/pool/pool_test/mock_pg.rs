@@ -4,15 +4,12 @@
 //! startup handshake (trust auth), simple query responses, and extended query
 //! protocol. Configurable to return canned responses or simulate failures.
 //!
-//! The text of a query steers its reply: `SELECT 'x'` returns the row `x`,
-//! `SET client_encoding = 'x'` reports the value `x`, and the replies to a text
-//! with `held` in it wait for the next other text.
+//! The text of a query steers its reply: `SELECT 'x'` returns the row `x`, and
+//! the replies to a text with `held` in it wait for the next other text.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -23,7 +20,7 @@ use tokio_util::codec::Framed;
 use halephant_core::auth::scram::ScramVerifier;
 use halephant_core::proto::backend::{BackendMessage, NoticeFields};
 use halephant_core::proto::codec::FrontendCodec;
-use halephant_core::proto::frontend::{FrontendMessage, TargetKind};
+use halephant_core::proto::frontend::FrontendMessage;
 use halephant_core::proto::types::TransactionStatus;
 use tinyscram::ServerSession;
 
@@ -37,8 +34,6 @@ pub(crate) struct MockPg {
     received_queries: Arc<Mutex<Vec<String>>>,
     /// Statement names from Parse messages the mock has received.
     received_parses: Arc<Mutex<Vec<String>>>,
-    /// Statement names from Close messages the mock has received.
-    received_closes: Arc<Mutex<Vec<String>>>,
     /// The `user` startup parameter of every connection, in accept order.
     received_startup_users: Arc<Mutex<Vec<String>>>,
 }
@@ -106,27 +101,15 @@ pub(crate) fn test_verifier(password: &str) -> ScramVerifier {
 impl MockPg {
     /// Start a mock PostgreSQL server on a random port.
     pub(crate) async fn start(behavior: MockBehavior) -> Self {
-        Self::start_with_opts(behavior, false, Duration::ZERO).await
+        Self::start_with_role(behavior, false).await
     }
 
     /// Start a mock that advertises itself as a replica (for topology discovery).
     pub(crate) async fn start_replica(behavior: MockBehavior) -> Self {
-        Self::start_with_opts(behavior, true, Duration::ZERO).await
+        Self::start_with_role(behavior, true).await
     }
 
-    /// Start a mock that sleeps `delay` before answering each message in the
-    /// main loop. A slow backend lets a pipelining client's buffered
-    /// follow-on messages be read by the proxy before any reply arrives,
-    /// which deterministically exposes read-ahead-across-`Sync` bugs.
-    pub(crate) async fn start_slow(behavior: MockBehavior, delay: Duration) -> Self {
-        Self::start_with_opts(behavior, false, delay).await
-    }
-
-    async fn start_with_opts(
-        behavior: MockBehavior,
-        is_replica: bool,
-        response_delay: Duration,
-    ) -> Self {
+    async fn start_with_role(behavior: MockBehavior, is_replica: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(Notify::new());
@@ -135,11 +118,9 @@ impl MockPg {
         let count = Arc::clone(&connection_count);
         let received_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let received_parses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let received_closes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let received_startup_users: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let queries_for_task = Arc::clone(&received_queries);
         let parses_for_task = Arc::clone(&received_parses);
-        let closes_for_task = Arc::clone(&received_closes);
         let users_for_task = Arc::clone(&received_startup_users);
 
         let handle = tokio::spawn(async move {
@@ -152,10 +133,9 @@ impl MockPg {
                         let behavior = behavior.clone();
                         let queries = Arc::clone(&queries_for_task);
                         let parses = Arc::clone(&parses_for_task);
-                        let closes = Arc::clone(&closes_for_task);
                         let users = Arc::clone(&users_for_task);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, process_id, behavior, is_replica, response_delay, queries, parses, closes, users).await {
+                            if let Err(e) = handle_connection(stream, process_id, behavior, is_replica, queries, parses, users).await {
                                 let _ = e;
                             }
                         });
@@ -172,7 +152,6 @@ impl MockPg {
             connection_count,
             received_queries,
             received_parses,
-            received_closes,
             received_startup_users,
         }
     }
@@ -199,11 +178,6 @@ impl MockPg {
         self.received_parses.lock().clone()
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn received_closes(&self) -> Vec<String> {
-        self.received_closes.lock().clone()
-    }
-
     /// Snapshot of the `user` startup parameter of every accepted
     /// connection, in accept order. Lets tests assert which upstream
     /// role halephant authenticated as.
@@ -218,16 +192,13 @@ impl MockPg {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: TcpStream,
     process_id: u32,
     behavior: MockBehavior,
     is_replica: bool,
-    response_delay: Duration,
     received_queries: Arc<Mutex<Vec<String>>>,
     received_parses: Arc<Mutex<Vec<String>>>,
-    received_closes: Arc<Mutex<Vec<String>>>,
     received_startup_users: Arc<Mutex<Vec<String>>>,
 ) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, FrontendCodec::new());
@@ -275,7 +246,6 @@ async fn handle_connection(
         value: "UTF8".into(),
     })
     .await?;
-    conn.feed(client_encoding("UTF8")).await?;
     conn.feed(BackendMessage::BackendKeyData {
         process_id: process_id as i32,
         secret_key: 1,
@@ -296,29 +266,12 @@ async fn handle_connection(
     }
 
     // Main loop: respond to messages.
-    let mut in_transaction = false;
-    // Statement names currently prepared on this backend connection,
-    // mirroring real PostgreSQL: a non-empty name can only be prepared
-    // once until closed or deallocated.
-    let mut prepared_names: HashSet<String> = HashSet::new();
     let mut held = false;
 
     loop {
         let Some(msg) = conn.next().await.transpose()? else {
             return Ok(());
         };
-
-        // Optional slow backend: lets a pipelining client's buffered
-        // follow-on messages reach the proxy before any reply does.
-        if !response_delay.is_zero() {
-            tokio::time::sleep(response_delay).await;
-        }
-
-        match &msg {
-            FrontendMessage::Query(text) => held = text.contains("held"),
-            FrontendMessage::Parse(parse) => held = parse.query.contains("held"),
-            _ => {}
-        }
 
         match msg {
             FrontendMessage::Terminate => return Ok(()),
@@ -327,6 +280,7 @@ async fn handle_connection(
                 // Record before early-returning so the `CloseOnQuery`
                 // behavior is still observable in `received_queries`.
                 received_queries.lock().push(q.clone());
+                held = q.contains("held");
 
                 if matches!(behavior, MockBehavior::CloseOnQuery) {
                     return Ok(());
@@ -338,92 +292,40 @@ async fn handle_connection(
                     continue;
                 }
 
-                // Handle transaction control.
-                if q_upper.starts_with("BEGIN") || q_upper.starts_with("START") {
-                    in_transaction = true;
-                    conn.feed(BackendMessage::CommandComplete("BEGIN".into()))
-                        .await?;
-                    conn.feed(BackendMessage::ReadyForQuery(
-                        TransactionStatus::InTransaction,
-                    ))
-                    .await?;
-                } else if q_upper.starts_with("COMMIT") || q_upper.starts_with("END") {
-                    in_transaction = false;
-                    conn.feed(BackendMessage::CommandComplete("COMMIT".into()))
-                        .await?;
-                    conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-                        .await?;
-                } else if q_upper.starts_with("ROLLBACK") || q_upper.starts_with("ABORT") {
-                    in_transaction = false;
-                    conn.feed(BackendMessage::CommandComplete("ROLLBACK".into()))
-                        .await?;
-                    conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
-                        .await?;
-                } else {
-                    // Handle multi-statement reset queries (CLOSE ALL; UNLISTEN *; etc.)
-                    let stmts: Vec<&str> = q.split(';').filter(|s| !s.trim().is_empty()).collect();
-                    for stmt in &stmts {
-                        let trimmed = stmt.trim().to_ascii_uppercase();
-                        if trimmed.starts_with("SELECT") {
-                            conn.feed(BackendMessage::RowDescription(vec![])).await?;
-                            if trimmed.contains("PG_IS_IN_RECOVERY") {
-                                let row = if is_replica {
-                                    vec![Some(b"t".to_vec()), None]
-                                } else {
-                                    let wal_file = b"000000010000000000000001".to_vec();
-                                    vec![Some(b"f".to_vec()), Some(wal_file)]
-                                };
-                                conn.feed(BackendMessage::DataRow(row)).await?;
-                            } else if let Some(literal) = stmt.split('\'').nth(1)
-                                && !(reset && matches!(behavior, MockBehavior::ResetWithoutValue))
-                            {
-                                conn.feed(BackendMessage::DataRow(vec![Some(literal.into())]))
-                                    .await?;
-                            }
-                            conn.feed(BackendMessage::CommandComplete("SELECT 1".into()))
+                // Handle multi-statement reset queries (CLOSE ALL; UNLISTEN *; etc.)
+                let stmts: Vec<&str> = q.split(';').filter(|s| !s.trim().is_empty()).collect();
+                for stmt in &stmts {
+                    let trimmed = stmt.trim().to_ascii_uppercase();
+                    if trimmed.starts_with("SELECT") {
+                        conn.feed(BackendMessage::RowDescription(vec![])).await?;
+                        if trimmed.contains("PG_IS_IN_RECOVERY") {
+                            let row = if is_replica {
+                                vec![Some(b"t".to_vec()), None]
+                            } else {
+                                let wal_file = b"000000010000000000000001".to_vec();
+                                vec![Some(b"f".to_vec()), Some(wal_file)]
+                            };
+                            conn.feed(BackendMessage::DataRow(row)).await?;
+                        } else if let Some(literal) = stmt.split('\'').nth(1)
+                            && !(reset && matches!(behavior, MockBehavior::ResetWithoutValue))
+                        {
+                            conn.feed(BackendMessage::DataRow(vec![Some(literal.into())]))
                                 .await?;
-                        } else {
-                            if trimmed == "DEALLOCATE ALL" {
-                                prepared_names.clear();
-                            }
-                            let tag = trimmed.split_whitespace().next().unwrap_or("OK").to_owned();
-                            conn.feed(BackendMessage::CommandComplete(tag)).await?;
-                            if matches!(trimmed.as_str(), "RESET ALL" | "RESET CLIENT_ENCODING") {
-                                conn.feed(client_encoding("UTF8")).await?;
-                            } else if trimmed.starts_with("SET CLIENT_ENCODING")
-                                && let Some(value) = stmt.split('\'').nth(1)
-                            {
-                                conn.feed(client_encoding(value)).await?;
-                            }
                         }
-                    }
-                    let status = if in_transaction {
-                        TransactionStatus::InTransaction
+                        conn.feed(BackendMessage::CommandComplete("SELECT 1".into()))
+                            .await?;
                     } else {
-                        TransactionStatus::Idle
-                    };
-                    conn.feed(BackendMessage::ReadyForQuery(status)).await?;
+                        let tag = trimmed.split_whitespace().next().unwrap_or("OK").to_owned();
+                        conn.feed(BackendMessage::CommandComplete(tag)).await?;
+                    }
                 }
+                conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
+                    .await?;
             }
 
-            FrontendMessage::Parse(ref parse) => {
-                received_parses.lock().push(parse.name.clone());
-                // A query containing "INVALID" fails at Parse time, like a
-                // syntax/type error, and is NOT recorded as prepared.
-                if parse.query.to_ascii_uppercase().contains("INVALID") {
-                    conn.feed(BackendMessage::ErrorResponse(parse_failed(&parse.query)))
-                        .await?;
-                } else if !parse.name.is_empty() && !prepared_names.insert(parse.name.clone()) {
-                    // A non-empty name already prepared on this connection
-                    // draws 42P05, exactly as PostgreSQL does. This is what
-                    // makes session-mode backend reuse (Issue 2) observable.
-                    conn.feed(BackendMessage::ErrorResponse(duplicate_prepared(
-                        &parse.name,
-                    )))
-                    .await?;
-                } else {
-                    conn.feed(BackendMessage::ParseComplete).await?;
-                }
+            FrontendMessage::Parse(parse) => {
+                received_parses.lock().push(parse.name);
+                conn.feed(BackendMessage::ParseComplete).await?;
             }
             FrontendMessage::Bind(_) => {
                 conn.feed(BackendMessage::BindComplete).await?;
@@ -436,20 +338,10 @@ async fn handle_connection(
                     .await?;
             }
             FrontendMessage::Sync => {
-                let status = if in_transaction {
-                    TransactionStatus::InTransaction
-                } else {
-                    TransactionStatus::Idle
-                };
-                conn.feed(BackendMessage::ReadyForQuery(status)).await?;
+                conn.feed(BackendMessage::ReadyForQuery(TransactionStatus::Idle))
+                    .await?;
             }
-            FrontendMessage::Close(ref close) => {
-                received_closes.lock().push(close.name.clone());
-                // Closing a prepared statement frees its name for reuse.
-                // Portal closes don't touch the statement namespace.
-                if close.kind == TargetKind::Statement {
-                    prepared_names.remove(&close.name);
-                }
+            FrontendMessage::Close(_) => {
                 conn.feed(BackendMessage::CloseComplete).await?;
             }
             _ => {}
@@ -461,28 +353,6 @@ async fn handle_connection(
     }
 }
 
-fn client_encoding(value: &str) -> BackendMessage {
-    BackendMessage::ParameterStatus {
-        name: "client_encoding".into(),
-        value: value.into(),
-    }
-}
-
-/// Build a `42P05 duplicate_prepared_statement` error matching what
-/// PostgreSQL returns when a statement name is already prepared.
-fn duplicate_prepared(name: &str) -> NoticeFields {
-    NoticeFields {
-        fields: vec![
-            (b'S', "ERROR".to_owned()),
-            (b'C', "42P05".to_owned()),
-            (
-                b'M',
-                format!("prepared statement \"{name}\" already exists"),
-            ),
-        ],
-    }
-}
-
 /// Build a FATAL ErrorResponse like PostgreSQL sends when it refuses a
 /// startup attempt outright (for example `57P03` during shutdown).
 fn fatal_error(code: &str, message: &str) -> NoticeFields {
@@ -491,17 +361,6 @@ fn fatal_error(code: &str, message: &str) -> NoticeFields {
             (b'S', "FATAL".to_owned()),
             (b'C', code.to_owned()),
             (b'M', message.to_owned()),
-        ],
-    }
-}
-
-/// Build a `42601 syntax_error` for a `Parse` that fails on the backend.
-fn parse_failed(query: &str) -> NoticeFields {
-    NoticeFields {
-        fields: vec![
-            (b'S', "ERROR".to_owned()),
-            (b'C', "42601".to_owned()),
-            (b'M', format!("syntax error in query: {query}")),
         ],
     }
 }

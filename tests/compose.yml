@@ -1,0 +1,64 @@
+# The servers of the wire tests: a primary and a replica that streams from it.
+#
+#   docker compose -f tests/compose.yml up --wait
+#   cargo test --test wire -- --ignored
+#   docker compose -f tests/compose.yml down --volumes
+#
+# POSTGRES_MAJOR selects the version, from 15 to 19. HALEPHANT_TEST_PRIMARY and HALEPHANT_TEST_REPLICA name servers at
+# other addresses.
+
+name: halephant-wire
+
+x-server: &server
+  image: postgres:${POSTGRES_MAJOR:-18}
+  # The data lives in memory, so each start begins with an empty server and a new copy of it.
+  tmpfs: /tmp
+  environment:
+    PGDATA: /tmp/pgdata
+    PGPASSWORD: halephant
+    POSTGRES_PASSWORD: halephant
+  configs:
+    - postgresql.conf
+    - pg_hba.conf
+
+x-healthcheck: &healthcheck
+  interval: 1s
+  timeout: 5s
+  retries: 60
+
+services:
+  primary:
+    <<: *server
+    command: postgres -c config_file=/postgresql.conf
+    ports:
+      - 127.0.0.1:55432:5432
+    healthcheck:
+      <<: *healthcheck
+      test: pg_isready --host 127.0.0.1 --username postgres
+
+  replica:
+    <<: *server
+    user: postgres
+    entrypoint:
+      - sh
+      - -c
+      - |
+        until pg_basebackup --host primary --pgdata "$$PGDATA" --write-recovery-conf --checkpoint fast; do sleep 1; done
+        exec postgres -c config_file=/postgresql.conf
+    ports:
+      - 127.0.0.1:55433:5432
+    healthcheck:
+      <<: *healthcheck
+      test: psql --host 127.0.0.1 --command "select status from pg_stat_wal_receiver" | grep --quiet streaming
+
+configs:
+  postgresql.conf:
+    content: |
+      listen_addresses = '*'
+      hba_file = '/pg_hba.conf'
+      max_connections = 500
+  pg_hba.conf:
+    content: |
+      local all         all     scram-sha-256
+      host  all         all all scram-sha-256
+      host  replication all all scram-sha-256

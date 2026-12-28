@@ -79,6 +79,9 @@ opentelemetry-otlp = { version = "0.31", default-features = false, features = [
 opentelemetry-appender-tracing = { version = "0.31", default-features = false }
 tracing-opentelemetry = "0.32"
 
+# Tests
+postgres-protocol = "0.6.13"
+
 # Internal crates
 halephant-core = { version = "0.10.0", path = "crates/halephant-core" }
 
