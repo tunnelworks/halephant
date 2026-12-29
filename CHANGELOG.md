@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.12.0
+
+- Each reply reaches the client that asked for it, also when a client sends several requests in a single write. Examples
+  are three queries, a `ROLLBACK` with the next query behind it, and a query ahead of a batch without its `Sync`. The
+  replies to the later requests used to get lost or to reach the next client.
+- Halephant forwards the next request of a client when PostgreSQL has answered the one before it. Each further `Query`
+  or `Sync` in a single write therefore costs a round trip between halephant and PostgreSQL. The messages of a batch
+  still travel together.
+- When a client leaves during a statement, the statement keeps its place in the pool until it ends. PostgreSQL therefore
+  runs no more statements than `max_connections`. Set `statement_timeout` for the pool user to end a statement that
+  nobody waits for. The guide on backpressure shows the setting, and it names the exception: a batch without its `Sync`.
+- `COPY FROM STDIN` works through the extended query protocol, as tokio-postgres sends it. Outside a transaction it used
+  to wait without end and to hold its server connection.
+- Copy data that arrives after its `COPY` failed takes no server connection. It used to hold one until the client sent
+  its next query.
+- The replies within a batch keep the order of their messages, and a message that PostgreSQL skips after an error gets
+  no reply. Halephant used to answer the `Close` of a statement, and the `Parse` of a statement that the server already
+  had, ahead of the replies before them.
+- A batch can prepare more statements than `max_prepared_statements`. Halephant closes the least recently used ones when
+  the connection goes back to the pool.
+- A client can prepare a statement again after `DISCARD ALL`, or after a `DEALLOCATE ALL` next to other statements. In
+  some cases, halephant used to believe that the server still had it, and its use failed with `26000`.
+
 ## 0.11.0
 
 - Halephant passes each message on as its sender wrote it. Queries, parameters, results, and errors in an encoding such
@@ -8,8 +31,8 @@
   the connection.
 - PostgreSQL checks the parameters and the types of a statement, so a malformed message gets the error of PostgreSQL,
   and the session goes on. Halephant used to end the connection.
-- Two prepared statements with the same bytes stay apart when their clients use a different `client_encoding`. The second
-  one used to get the text of the first.
+- Two prepared statements with the same bytes stay apart when their clients use a different `client_encoding`. The
+  second one used to get the text of the first.
 - In the listen mode `multiplex`, a `LISTEN` whose channel name is not valid UTF-8 draws an error.
 - A statement takes up to 65,535 parameters, as on a direct connection. The limit used to be 32,767.
 - Halephant applies the message limits of PostgreSQL: 10,000 bytes for a startup packet, 65,535 bytes during the login,
