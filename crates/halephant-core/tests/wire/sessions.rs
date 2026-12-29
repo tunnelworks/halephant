@@ -196,6 +196,28 @@ async fn a_client_that_leaves_before_its_replies() {
 
 #[tokio::test]
 #[ignore = "needs the servers of tests/compose.yml"]
+async fn a_statement_keeps_its_place_until_its_end() {
+    let proxy = Proxy::start().await;
+    for pool in [proxy.pool("transaction"), proxy.pool("session")] {
+        for statement in [
+            query("select pg_sleep(60)"),
+            batch("select pg_sleep(60)", &[]),
+        ] {
+            let mut client = Client::login(&pool).await;
+            let limit = query("set local statement_timeout = '500ms'");
+            client.ask([query("begin"), limit]).await;
+            client.send([statement]).await;
+            client.reconnect().await;
+
+            let running = "query like 'select pg_sleep%' and state = 'active'";
+            let count = format!("select count(*) from pg_stat_activity where {running}");
+            assert_eq!(values(&client.ask([query(&count)]).await), ["0"]);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
 async fn many_clients_share_a_connection() {
     let proxy = Proxy::start().await;
     for pool in [proxy.pool("transaction"), proxy.pool("session")] {

@@ -9,12 +9,8 @@
 //!    based on a hash of the query text and parameter types.
 //! 2. Maintaining a per-client mapping from client-side names to
 //!    canonical names.
-//! 3. Tracking which canonical statements each server connection has
-//!    prepared. (Per-connection state lives on
-//!    [`crate::connections::server::PreparedStatements`] so it can travel
-//!    with the [`crate::connections::server::ServerConn`] it belongs
-//!    to, and decides which backend replies to filter.)
-//! 4. Transparently re-preparing statements on cache miss.
+//! 3. Transparently re-preparing a statement that the server
+//!    connection lacks. Each [`ServerConn`] knows its statements.
 //!
 //! The global, reference-counted store of Parse messages lives in
 //! [`crate::pool::prepared::StatementStore`].
@@ -22,16 +18,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use futures_util::SinkExt;
+use anyhow::Context;
 use sha2::{Digest, Sha256};
-use tokio::net::TcpStream;
-use tokio_util::codec::Framed;
+use tracing::trace;
 
-use crate::connections::server::{ClientParse, Reprepare, ServerConn};
+use crate::connections::server::ServerConn;
 use crate::pool::PoolManager;
 use crate::pool::prepared::StatementStore;
-use crate::proto::backend;
-use crate::proto::frame::{Codec, Frame};
+use crate::proto::frame::Frame;
 use crate::proto::frontend::{self, Bind, Parse, Target};
 
 // ---------------------------------------------------------------------------
@@ -146,146 +140,75 @@ impl Drop for PreparedGuard {
 // Outbound rewriting + server-side preparation
 // ---------------------------------------------------------------------------
 
-/// Rewrite outbound (client → server) messages to use canonical prepared
-/// statement names. If the server doesn't have a needed statement, prepare it
-/// first (including LRU eviction if necessary).
-/// Returns `Some(msg)` to forward to server, or `None` if the message was
-/// consumed (synthetic response already sent to client).
-pub(super) async fn rewrite_outbound(
+/// Sends a message of the client to the server, under the canonical name of its statement.
+///
+/// The server answers every message, so each reply comes in its place. Where the message has nothing
+/// to do, it names the unnamed statement of the server, which serves no client.
+pub(super) async fn forward(
     msg: Frame,
     client_prepared: &mut ClientPrepared,
     server: &mut ServerConn,
-    pools: &Arc<PoolManager>,
-    client: &mut Framed<TcpStream, Codec>,
-) -> anyhow::Result<Option<Frame>> {
-    match msg.tag {
+    pools: &PoolManager,
+) -> anyhow::Result<()> {
+    let msg = match msg.tag {
         frontend::PARSE => {
             let parse = Parse::read(&msg)?;
             let encoding = server.params.get(&b"client_encoding"[..]);
             let encoding = encoding.map_or(&[][..], |report| &report.body);
-            let canon = {
-                let mut store = pools.stmt_store.lock();
-                client_prepared.register(encoding, &parse, &mut store)
-            };
-
-            match server.statements.note_client_parse(&canon) {
-                ClientParse::Synthesize => {
-                    // Already prepared on this backend — either the client
-                    // re-Parsed a query it already sent, or another client
-                    // prepared the same canonical first. Re-Parsing the
-                    // canonical name would draw "prepared statement already
-                    // exists", so skip the backend round-trip and answer
-                    // synthetically.
-                    client.send(backend::parse_complete()).await?;
-                    Ok(None)
-                }
-                ClientParse::Forward { eviction } => {
-                    // Not on this backend yet. Forward the Parse under its
-                    // canonical name so the backend's own ParseComplete
-                    // flows back in order — no synthetic reply, no
-                    // out-of-band Sync. Evict first if the cache was full.
-                    send_eviction(eviction, server).await?;
-                    Ok(Some(frontend::parse(
-                        canon.as_bytes(),
-                        &parse.query,
-                        &parse.types,
-                    )))
-                }
+            let canon = client_prepared.register(encoding, &parse, &mut pools.stmt_store.lock());
+            if !server.holds(&canon) {
+                let parse = frontend::parse(canon.as_bytes(), &parse.query, &parse.types);
+                return Ok(server.prepare(&canon, parse, false).await?);
             }
+            frontend::parse(b"", b"", &[0; 2])
         }
-
         frontend::BIND => {
             let bind = Bind::read(&msg)?;
-            let Some(canon) = client_prepared.resolve(&bind.statement) else {
-                return Ok(Some(msg));
-            };
-            ensure_prepared(canon, server, pools).await?;
-            Ok(Some(frontend::bind(
-                &bind.portal,
-                canon.as_bytes(),
-                &bind.rest,
-            )))
+            if let Some(canon) = client_prepared.resolve(&bind.statement) {
+                ensure_prepared(canon, server, pools).await?;
+                frontend::bind(&bind.portal, canon.as_bytes(), &bind.rest)
+            } else {
+                msg
+            }
         }
-
         frontend::DESCRIBE => {
             let target = Target::read(&msg)?;
             if target.kind == frontend::STATEMENT
                 && let Some(canon) = client_prepared.resolve(&target.name)
             {
                 ensure_prepared(canon, server, pools).await?;
-                return Ok(Some(frontend::describe(target.kind, canon.as_bytes())));
+                frontend::describe(target.kind, canon.as_bytes())
+            } else {
+                msg
             }
-            Ok(Some(msg))
         }
-
         frontend::CLOSE => {
-            // Statement closes are absorbed by `handle_close_intercept`
-            // before reaching here, so this is a portal close. Forward it
-            // and record that its `CloseComplete` belongs to the client —
-            // this keeps the `CloseComplete` FIFO aligned with any
-            // interleaved eviction closes.
-            server.statements.note_portal_close();
-            Ok(Some(msg))
+            let target = Target::read(&msg)?;
+            if target.kind == frontend::STATEMENT {
+                client_prepared.remove(&target.name, &mut pools.stmt_store.lock());
+                frontend::close(target.kind, b"")
+            } else {
+                msg
+            }
         }
-
-        _ => Ok(Some(msg)),
-    }
+        _ => msg,
+    };
+    trace!(?msg, "client -> server");
+    Ok(server.send(msg).await?)
 }
 
-/// Ensure a canonical statement is prepared on the server connection.
-///
-/// On a cache miss the stored `Parse` is injected into the normal
-/// outbound stream — **without** a `Sync` and without draining the
-/// backend — and [`PreparedStatements`] records the disposition so the
-/// proxy strips the matching `ParseComplete`/`CloseComplete` from the
-/// client-facing stream. (The previous implementation injected a `Sync`
-/// and drained to `ReadyForQuery`, which discarded responses the backend
-/// had buffered for the client's own pipelined messages — corrupting the
-/// stream for drivers that batch statements.)
-///
-/// Used for `Bind`/`Describe`-triggered re-preparation, where the client
-/// never sent a `Parse`, so the injected `ParseComplete` is suppressed.
-///
-/// [`PreparedStatements`]: crate::connections::server::PreparedStatements
+/// Prepares a statement for a client that prepared it on another connection.
 async fn ensure_prepared(
     canon: &str,
     server: &mut ServerConn,
-    pools: &Arc<PoolManager>,
+    pools: &PoolManager,
 ) -> anyhow::Result<()> {
-    match server.statements.note_reprepare(canon) {
-        Reprepare::AlreadyPrepared => Ok(()),
-        Reprepare::Prepare { eviction } => {
-            // Any canonical in `client_prepared` keeps its `Parse` in the
-            // store (the ref is held until release), so this lookup is
-            // effectively infallible. On the impossible miss we bail and
-            // the connection is discarded, so the optimistic insert
-            // `note_reprepare` just made never reaches the pool.
-            let stored_parse = {
-                let store = pools.stmt_store.lock();
-                store.get(canon).cloned()
-            };
-            let Some(parse) = stored_parse else {
-                anyhow::bail!("no stored Parse for canonical statement {canon}");
-            };
-            send_eviction(eviction, server).await?;
-            server.send(parse).await?;
-            Ok(())
-        }
+    if server.holds(canon) {
+        return Ok(());
     }
-}
-
-/// Send a statement `Close` for an LRU-evicted canonical, if any. Its
-/// `CloseComplete` is already queued for suppression by the
-/// [`PreparedStatements`] call that returned `eviction`.
-///
-/// [`PreparedStatements`]: crate::connections::server::PreparedStatements
-async fn send_eviction(eviction: Option<String>, server: &mut ServerConn) -> anyhow::Result<()> {
-    if let Some(evicted) = eviction {
-        server
-            .send(frontend::close(frontend::STATEMENT, evicted.as_bytes()))
-            .await?;
-    }
-    Ok(())
+    let parse = pools.stmt_store.lock().get(canon).cloned();
+    let parse = parse.with_context(|| format!("no stored Parse for the statement {canon}"))?;
+    Ok(server.prepare(canon, parse, true).await?)
 }
 
 // ---------------------------------------------------------------------------

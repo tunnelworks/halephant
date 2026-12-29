@@ -4,8 +4,7 @@
 //! startup handshake (trust auth), simple query responses, and extended query
 //! protocol. Configurable to return canned responses or simulate failures.
 //!
-//! The text of a query steers its reply: `SELECT 'x'` returns the row `x`, and
-//! the replies to a text with `held` in it wait for the next other text.
+//! `SELECT 'x'` returns the row `x`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -252,8 +251,6 @@ async fn handle_connection(
     }
 
     // Main loop: respond to messages.
-    let mut held = false;
-
     loop {
         let Some(msg) = conn.next().await.transpose()? else {
             return Ok(());
@@ -267,7 +264,6 @@ async fn handle_connection(
                 // Record before early-returning so the `CloseOnQuery`
                 // behavior is still observable in `received_queries`.
                 received_queries.lock().push(q.clone());
-                held = q.contains("held");
 
                 if matches!(behavior, MockBehavior::CloseOnQuery) {
                     return Ok(());
@@ -329,9 +325,7 @@ async fn handle_connection(
             _ => {}
         }
 
-        if !held {
-            SinkExt::flush(&mut conn).await?;
-        }
+        SinkExt::flush(&mut conn).await?;
     }
 }
 

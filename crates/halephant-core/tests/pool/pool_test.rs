@@ -15,12 +15,12 @@ use tokio_util::codec::Framed;
 use halephant_core::auth::Authenticator;
 use halephant_core::config::Config;
 use halephant_core::config::cluster::pool::{ListenMode, PoolMode};
-use halephant_core::connections::server::{Reply, ServerConn};
+use halephant_core::connections::server::ServerConn;
 use halephant_core::pool::PoolManager;
 use halephant_core::pool::types::{CheckoutError, classify_checkout_error};
 use halephant_core::proto::backend::{
-    self, DATA_ROW, ERROR_RESPONSE, Fields, NOTICE_RESPONSE, READY_FOR_QUERY, Status,
-    command_complete, ready_for_query,
+    self, ERROR_RESPONSE, Fields, NOTICE_RESPONSE, READY_FOR_QUERY, Status, command_complete,
+    ready_for_query,
 };
 use halephant_core::proto::frame::{Codec, Frame};
 use halephant_core::proto::frontend::{self, sync, terminate};
@@ -843,42 +843,6 @@ async fn a_guard_that_drops_outside_of_a_runtime_closes_its_connection() {
     mock.stop().await;
 }
 
-#[tokio::test]
-async fn the_reset_reads_past_stale_replies() {
-    let mock = MockPg::start(MockBehavior::Ok).await;
-    let (pools, _config) = setup_pool_with_config(test_config_shared(&mock.addr(), 1), &mock);
-    let client = test_client_guard();
-
-    let mut guard = pools
-        .checkout(&client, "testdb", "testuser", false)
-        .await
-        .unwrap();
-    for text in ["SELECT 'first'", "SELECT 'held 1'", "SELECT 'held 2'"] {
-        guard.conn().send(query(text)).await.unwrap();
-    }
-    while !guard.conn().at_rest() {
-        guard.conn().next().await.unwrap();
-    }
-    guard.conn().statements.note_reprepare("held 2");
-    drop(guard);
-
-    let mut guard = pools
-        .checkout(&client, "testdb", "testuser", false)
-        .await
-        .unwrap();
-    assert_eq!(process(guard.conn()), 1);
-    assert_eq!(guard.conn().statements.next_parse_reply(), Reply::Forward);
-    guard.conn().send(query("SELECT 'own'")).await.unwrap();
-    let row = loop {
-        let frame = guard.conn().next().await.unwrap().unwrap();
-        if frame.tag == DATA_ROW {
-            break backend::values(&frame).unwrap();
-        }
-    };
-    assert_eq!(row, [Some("own".into())]);
-    mock.stop().await;
-}
-
 /// How long the reset of a connection takes on the paused clock, and the backend process that
 /// serves the next client.
 async fn after_reset(behavior: MockBehavior) -> (std::time::Duration, u32) {
@@ -908,6 +872,12 @@ async fn after_reset(behavior: MockBehavior) -> (std::time::Duration, u32) {
 async fn a_reset_without_its_value_closes_the_connection() {
     let (_, process) = after_reset(MockBehavior::ResetWithoutValue).await;
     assert_eq!(process, 2);
+}
+
+#[tokio::test]
+async fn a_reply_that_nobody_asked_for_costs_its_connection() {
+    let stray = MockBehavior::AfterReady(ready_for_query(Status::Idle));
+    assert_eq!(after_reset(stray).await.1, 2);
 }
 
 #[tokio::test]

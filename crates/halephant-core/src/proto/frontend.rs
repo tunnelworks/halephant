@@ -9,8 +9,13 @@ use crate::errors::ProtocolError;
 
 pub const BIND: u8 = b'B';
 pub const CLOSE: u8 = b'C';
+pub const COPY_DATA: u8 = b'd';
+pub const COPY_DONE: u8 = b'c';
+pub const COPY_FAIL: u8 = b'f';
 pub const DESCRIBE: u8 = b'D';
 pub const EXECUTE: u8 = b'E';
+pub const FLUSH: u8 = b'H';
+pub const FUNCTION_CALL: u8 = b'F';
 pub const PARSE: u8 = b'P';
 pub const PASSWORD: u8 = b'p';
 pub const QUERY: u8 = b'Q';

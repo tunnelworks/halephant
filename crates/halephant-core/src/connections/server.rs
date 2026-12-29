@@ -5,10 +5,9 @@
 //! connection to an upstream PostgreSQL node — pool checkout, pool
 //! refill, topology probing, LISTEN/NOTIFY multiplex.
 //!
-//! The [`ServerConn`] data type and its per-connection prepared
-//! statement state [`PreparedStatements`] live here because they're
-//! "what `connect_server` returns" and travel together through
-//! every subsystem that holds an upstream connection.
+//! The [`ServerConn`] data type and the statements that it holds live
+//! here because they're "what `connect_server` returns" and travel
+//! together through every subsystem that holds an upstream connection.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -24,11 +23,12 @@ use crate::auth;
 use crate::config::cluster::pool::user::UserParameters;
 use crate::errors::ProtocolError;
 use crate::o11y;
-use crate::proto::backend::{self, Authentication, Fields, Status};
+use crate::proto::backend::{self, Authentication, Fields};
 use crate::proto::frame::{Codec, Frame};
 use crate::proto::frontend;
 
 use super::options::escape;
+use super::owed::Owed;
 use super::sock;
 
 // ---------------------------------------------------------------------------
@@ -45,42 +45,85 @@ pub struct ServerConn {
     /// The `BackendKeyData` message of the login.
     pub backend_key: Option<Frame>,
     pub created_at: Instant,
-    /// Per-connection prepared-statement state: which canonical statements
-    /// are prepared on this backend, plus the bookkeeping to filter the
-    /// backend's `ParseComplete`/`CloseComplete` replies that answer
-    /// messages halephant injected on the client's behalf.
-    pub statements: PreparedStatements,
+    statements: PreparedStatements,
     /// Whether a `PREPARE` statement ran since the last reset.
     pub(super) ran_prepare: bool,
-    at_rest: bool,
+    pub(crate) owed: Owed,
 }
 
 impl ServerConn {
-    /// Sends a message to the server.
+    /// Sends a message, and `next` returns its replies.
     pub async fn send(&mut self, frame: Frame) -> Result<(), ProtocolError> {
+        self.write(frame, false, None).await
+    }
+
+    /// Prepares a statement under its canonical name. If `hidden`, the reply stays inside, because
+    /// the client did not ask for it.
+    pub(crate) async fn prepare(
+        &mut self,
+        canon: &str,
+        parse: Frame,
+        hidden: bool,
+    ) -> Result<(), ProtocolError> {
+        self.make_room(1).await?;
+        self.write(parse, hidden, Some(canon.to_owned())).await
+    }
+
+    /// Closes the least recently used statements until `more` of them fit below the limit.
+    pub(super) async fn make_room(&mut self, more: usize) -> Result<(), ProtocolError> {
+        while let Some(evicted) = self.statements.evict(more) {
+            let close = frontend::close(frontend::STATEMENT, evicted.as_bytes());
+            self.write(close, true, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        frame: Frame,
+        hidden: bool,
+        canon: Option<String>,
+    ) -> Result<(), ProtocolError> {
         // Ahead of the write, because a dropped future leaves half a message behind.
-        self.at_rest = false;
+        self.owed.sent(&frame, hidden, canon);
         self.framed.send(frame).await
+    }
+
+    /// Whether the server has the statement, or has it before it reads the next message.
+    pub(crate) fn holds(&mut self, canon: &str) -> bool {
+        self.statements.touch(canon) || self.owed.prepares(canon)
     }
 
     /// Receives the next message of the server, or `None` at the end of the stream.
     pub async fn next(&mut self) -> Result<Option<Frame>, ProtocolError> {
-        let Some(frame) = self.framed.next().await.transpose()? else {
-            return Ok(None);
-        };
-        match frame.tag {
-            backend::READY_FOR_QUERY => self.at_rest = Status::read(&frame)? == Status::Idle,
-            backend::COMMAND_COMPLETE => self.ran_prepare |= frame.body == b"PREPARE\0"[..],
-            backend::PARAMETER_STATUS => note_setting(Arc::make_mut(&mut self.params), &frame)?,
-            _ => {}
+        loop {
+            let Some(frame) = self.framed.next().await.transpose()? else {
+                return Ok(None);
+            };
+            match frame.tag {
+                backend::COMMAND_COMPLETE => match &frame.body[..] {
+                    b"PREPARE\0" => self.ran_prepare = true,
+                    b"DISCARD ALL\0" | b"DEALLOCATE ALL\0" => self.statements.clear(),
+                    _ => {}
+                },
+                backend::PARAMETER_STATUS => note_setting(Arc::make_mut(&mut self.params), &frame)?,
+                _ => {}
+            }
+            let Some(answered) = self.owed.received(&frame)? else {
+                return Ok(Some(frame));
+            };
+            if let Some(canon) = answered.canon {
+                self.statements.insert(canon);
+            }
+            if !answered.hidden {
+                return Ok(Some(frame));
+            }
         }
-        Ok(Some(frame))
     }
 
-    /// Whether nothing went out since the last idle `ReadyForQuery`. Only then can another client
-    /// take the connection.
+    /// Whether another client can take the connection.
     pub fn at_rest(&self) -> bool {
-        self.at_rest
+        self.owed.at_rest()
     }
 
     /// Whether no unread byte waits. On an idle connection, a byte is the farewell of the server or
@@ -98,263 +141,56 @@ fn note_setting(params: &mut BTreeMap<Bytes, Frame>, report: &Frame) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// PreparedStatements — per-connection prepared-statement state
+// PreparedStatements — the statements that a connection holds
 // ---------------------------------------------------------------------------
 
-/// Per-connection prepared-statement state for the proxy: which canonical
-/// statements are prepared on this backend (LRU-bounded), plus the
-/// bookkeeping to filter the backend's `ParseComplete`/`CloseComplete`
-/// replies that answer messages halephant injected on the client's
-/// behalf.
-///
-/// halephant proxies the extended query protocol with statement-name
-/// rewriting and transparent (re)preparation, so it emits `Parse`/`Close`
-/// messages the client never sent (re-prepares, LRU evictions) and
-/// absorbs others (client statement closes). The backend's reply stream
-/// therefore carries `ParseComplete`/`CloseComplete` messages that do not
-/// match what the client expects, and the proxy must filter them — in
-/// FIFO order, correct under pipelining, and rolled back if a `Parse` is
-/// rejected.
-///
-/// The cache and the reply bookkeeping are deliberately one type so the
-/// invariant between them — every optimistic insert pairs with a queued
-/// reply disposition, and the error path reverts both — is enforced
-/// inside these methods rather than by convention across call sites. The
-/// methods are pure and return intents; the async proxy layer executes
-/// the wire actions.
-///
-/// Lives next to [`ServerConn`] because it is state that follows a
-/// connection through its lifetime — created at `connect_server` time,
-/// travelling from client to client.
-///
-/// Construct only via [`PreparedStatements::new`] so the LRU cap is
-/// always explicit; there is no `Default` (which would silently mean an
-/// unbounded cache). Pass `max = 0` to opt into unlimited caching.
-pub struct PreparedStatements {
-    /// Canonical statements prepared on this backend, LRU-bounded.
-    cache: Lru,
-    /// One entry per `Parse` sent to the backend, in send order: the
-    /// canonical name (to roll back the optimistic insert on rejection)
-    /// and whether the matching `ParseComplete` is forwarded to the
-    /// client or suppressed.
-    parse_replies: VecDeque<ParseReply>,
-    /// One entry per `Close` sent to the backend, in send order: whether
-    /// the matching `CloseComplete` is forwarded (a client portal close)
-    /// or suppressed (a halephant eviction close).
-    close_replies: VecDeque<Reply>,
-}
-
-/// A `Parse` awaiting its backend reply.
-struct ParseReply {
-    reply: Reply,
-    canon: String,
-}
-
-/// What to do with a backend reply that answers a tracked `Parse`/`Close`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Reply {
-    /// Deliver the reply to the client.
-    Forward,
-    /// Swallow the reply; the client never sent the message it answers.
-    Suppress,
-}
-
-/// Outcome of a client `Parse`, returned by [`PreparedStatements::note_client_parse`].
-#[derive(Debug)]
-pub enum ClientParse {
-    /// Already prepared on this backend — answer the client with a
-    /// synthetic `ParseComplete` and do not forward the `Parse`.
-    Synthesize,
-    /// Forward the (rewritten) `Parse` to the backend. Send a statement
-    /// `Close` for `eviction` first when `Some`.
-    Forward { eviction: Option<String> },
-}
-
-/// Outcome of an internal re-prepare, returned by [`PreparedStatements::note_reprepare`].
-#[derive(Debug)]
-pub enum Reprepare {
-    /// Already prepared on this backend — nothing to do.
-    AlreadyPrepared,
-    /// Inject a `Parse`. Send a statement `Close` for `eviction` first
-    /// when `Some`.
-    Prepare { eviction: Option<String> },
-}
-
-impl PreparedStatements {
-    pub fn new(max: u32) -> Self {
-        Self {
-            cache: Lru::new(max),
-            parse_replies: VecDeque::new(),
-            close_replies: VecDeque::new(),
-        }
-    }
-
-    /// Handle a client `Parse` for `canon`. On a cache hit the statement
-    /// is already on the backend, so the caller answers synthetically; on
-    /// a miss the caller forwards the rewritten `Parse` and the backend's
-    /// real `ParseComplete` flows back to the client in order.
-    pub fn note_client_parse(&mut self, canon: &str) -> ClientParse {
-        if self.cache.contains(canon) {
-            self.cache.touch(canon);
-            ClientParse::Synthesize
-        } else {
-            let eviction = self.record_prepare(canon, Reply::Forward);
-            ClientParse::Forward { eviction }
-        }
-    }
-
-    /// Handle an internal re-prepare triggered by a `Bind`/`Describe`
-    /// whose statement the client never (re-)`Parse`d. The injected
-    /// `ParseComplete` is suppressed.
-    pub fn note_reprepare(&mut self, canon: &str) -> Reprepare {
-        if self.cache.contains(canon) {
-            self.cache.touch(canon);
-            Reprepare::AlreadyPrepared
-        } else {
-            let eviction = self.record_prepare(canon, Reply::Suppress);
-            Reprepare::Prepare { eviction }
-        }
-    }
-
-    /// Insert `canon` optimistically and queue the disposition of its
-    /// `ParseComplete`. When the cache is full, queue the eviction
-    /// `Close`'s `CloseComplete` for suppression and return the evicted
-    /// name. Caller must have confirmed `canon` is not already cached.
-    fn record_prepare(&mut self, canon: &str, reply: Reply) -> Option<String> {
-        let eviction = self.cache.insert(canon.to_owned());
-        if eviction.is_some() {
-            self.close_replies.push_back(Reply::Suppress);
-        }
-        self.parse_replies.push_back(ParseReply {
-            reply,
-            canon: canon.to_owned(),
-        });
-        eviction
-    }
-
-    /// Record that a client portal `Close` is being forwarded, so its
-    /// `CloseComplete` is delivered to the client.
-    pub fn note_portal_close(&mut self) {
-        self.close_replies.push_back(Reply::Forward);
-    }
-
-    /// Disposition of the next `ParseComplete` from the backend. Defaults
-    /// to forwarding when nothing is tracked, so an unexpected reply
-    /// surfaces to the client rather than being silently dropped.
-    pub fn next_parse_reply(&mut self) -> Reply {
-        self.parse_replies
-            .pop_front()
-            .map_or(Reply::Forward, |p| p.reply)
-    }
-
-    /// Disposition of the next `CloseComplete` from the backend.
-    pub fn next_close_reply(&mut self) -> Reply {
-        self.close_replies.pop_front().unwrap_or(Reply::Forward)
-    }
-
-    /// Reconcile after a backend `ErrorResponse` aborts the current
-    /// extended-protocol batch: every message after the error is skipped,
-    /// so the still-pending replies never arrive. Roll back the optimistic
-    /// inserts of the unconfirmed `Parse`s and drop the orphaned `Close`
-    /// bookkeeping.
-    pub fn roll_back_after_error(&mut self) {
-        self.close_replies.clear();
-        while let Some(pending) = self.parse_replies.pop_front() {
-            self.cache.remove(&pending.canon);
-        }
-    }
-
-    /// `DISCARD ALL` or `DEALLOCATE ALL` ended every prepared statement on the backend.
-    pub fn discard_all(&mut self) {
-        self.cache.clear();
-    }
-
-    /// Drop pending reply bookkeeping between two clients. The cache
-    /// itself persists across the boundary.
-    pub fn reset_pending(&mut self) {
-        self.parse_replies.clear();
-        self.close_replies.clear();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Lru — canonical prepared-statement cache with LRU eviction
-// ---------------------------------------------------------------------------
-
-/// Tracks which canonical prepared statements exist on a server
-/// connection, with LRU eviction when the configured limit is reached.
-/// A private component of [`PreparedStatements`]; constructed only via
-/// `Lru::new` so the cap is always explicit.
-struct Lru {
-    /// Set of canonical names currently prepared on this server.
-    prepared: HashSet<String>,
-    /// LRU order: front = oldest, back = most recently used.
+/// The canonical names of the statements that a server connection holds.
+struct PreparedStatements {
+    names: HashSet<String>,
+    /// The names from the least to the most recently used one.
     order: VecDeque<String>,
-    /// Maximum statements to keep prepared per server connection.
+    /// The limit, or 0 for none.
     max: u32,
 }
 
-impl Lru {
+impl PreparedStatements {
     fn new(max: u32) -> Self {
         Self {
-            prepared: HashSet::new(),
+            names: HashSet::new(),
             order: VecDeque::new(),
             max,
         }
     }
 
-    /// Check whether the canonical statement is already prepared on this server.
-    fn contains(&self, canon: &str) -> bool {
-        self.prepared.contains(canon)
+    /// Marks a statement as used. Returns whether the connection holds it.
+    fn touch(&mut self, canon: &str) -> bool {
+        let held = self.names.contains(canon);
+        if held {
+            self.order.retain(|name| name != canon);
+            self.order.push_back(canon.to_owned());
+        }
+        held
     }
 
-    /// Mark a canonical statement as prepared on this server. Returns the name
-    /// of an evicted statement if the cache is full, which the caller must send
-    /// a `Close` for before preparing the new one.
-    fn insert(&mut self, canon: String) -> Option<String> {
-        if self.prepared.contains(&canon) {
-            // Move to back of LRU.
-            self.order.retain(|n| n != &canon);
+    fn insert(&mut self, canon: String) {
+        if self.names.insert(canon.clone()) {
             self.order.push_back(canon);
+        }
+    }
+
+    /// Takes out the least recently used statement, unless there is room for `more` of them.
+    fn evict(&mut self, more: usize) -> Option<String> {
+        if self.max == 0 || self.names.len() + more <= self.max as usize {
             return None;
         }
-
-        let evicted = if self.max > 0 && self.prepared.len() as u32 >= self.max {
-            self.evict()
-        } else {
-            None
-        };
-
-        self.prepared.insert(canon.clone());
-        self.order.push_back(canon);
-        evicted
-    }
-
-    /// Touch a statement in the LRU (it was used).
-    fn touch(&mut self, canon: &str) {
-        self.order.retain(|n| n != canon);
-        self.order.push_back(canon.to_owned());
-    }
-
-    /// Evict the least recently used statement. Returns the canonical name of
-    /// the evicted statement.
-    fn evict(&mut self) -> Option<String> {
         let name = self.order.pop_front()?;
-        self.prepared.remove(&name);
+        self.names.remove(&name);
         Some(name)
     }
 
-    /// Clear all tracked statements (called after DISCARD ALL).
     fn clear(&mut self) {
-        self.prepared.clear();
+        self.names.clear();
         self.order.clear();
-    }
-
-    /// Remove a single canonical statement from the cache. Used to roll
-    /// back an optimistic insert when the backend rejects the `Parse`.
-    fn remove(&mut self, canon: &str) {
-        self.prepared.remove(canon);
-        self.order.retain(|n| n != canon);
     }
 }
 
@@ -512,7 +348,7 @@ pub(crate) async fn connect_server(
             created_at: Instant::now(),
             statements: PreparedStatements::new(max_prepared),
             ran_prepare: false,
-            at_rest: true,
+            owed: Owed::nothing(),
         })
     }
     .await
@@ -536,186 +372,24 @@ pub(crate) async fn connect_server(
 mod tests {
     use super::*;
 
-    // -- Lru cache --
-
     #[test]
-    fn lru_insert_and_contains() {
-        let mut lru = Lru::new(10);
-        assert!(!lru.contains("stmt_a"));
-        lru.insert("stmt_a".into());
-        assert!(lru.contains("stmt_a"));
+    fn the_least_recently_used_statement_leaves_a_full_cache() {
+        let mut statements = PreparedStatements::new(2);
+        statements.insert("a".into());
+        assert_eq!(statements.evict(1), None);
+        statements.insert("b".into());
+        assert!(statements.touch("a"));
+
+        assert_eq!(statements.evict(1).as_deref(), Some("b"));
+        assert_eq!(statements.evict(1), None);
+        assert!(!statements.touch("b"));
     }
 
     #[test]
-    fn lru_eviction() {
-        let mut lru = Lru::new(2);
-        lru.insert("a".into());
-        lru.insert("b".into());
-
-        // Cache is full, inserting c should evict a (oldest).
-        let evicted = lru.insert("c".into());
-        assert_eq!(evicted, Some("a".into()));
-        assert!(!lru.contains("a"));
-        assert!(lru.contains("b"));
-        assert!(lru.contains("c"));
-    }
-
-    #[test]
-    fn lru_touch_prevents_eviction() {
-        let mut lru = Lru::new(2);
-        lru.insert("a".into());
-        lru.insert("b".into());
-
-        // Touch a — now b is the oldest.
-        lru.touch("a");
-
-        let evicted = lru.insert("c".into());
-        assert_eq!(evicted, Some("b".into()));
-        assert!(lru.contains("a"));
-        assert!(lru.contains("c"));
-    }
-
-    #[test]
-    fn lru_insert_existing_moves_to_back() {
-        let mut lru = Lru::new(2);
-        lru.insert("a".into());
-        lru.insert("b".into());
-
-        // Re-insert a — should not evict, just move to back.
-        let evicted = lru.insert("a".into());
-        assert!(evicted.is_none());
-
-        // Now b is oldest — inserting c evicts b.
-        let evicted = lru.insert("c".into());
-        assert_eq!(evicted, Some("b".into()));
-    }
-
-    #[test]
-    fn lru_clear() {
-        let mut lru = Lru::new(10);
-        lru.insert("a".into());
-        lru.insert("b".into());
-        lru.clear();
-        assert!(!lru.contains("a"));
-        assert!(!lru.contains("b"));
-    }
-
-    #[test]
-    fn lru_remove_frees_the_slot() {
-        let mut lru = Lru::new(2);
-        lru.insert("a".into());
-        lru.insert("b".into());
-        lru.remove("a");
-        assert!(!lru.contains("a"));
-        assert!(lru.contains("b"));
-        // The slot "a" freed leaves room for "c" without evicting "b".
-        assert!(lru.insert("c".into()).is_none());
-        assert!(lru.contains("b"));
-        assert!(lru.contains("c"));
-    }
-
-    // -- PreparedStatements (cache + reply bookkeeping together) --
-
-    #[test]
-    fn parse_replies_are_fifo() {
-        let mut ps = PreparedStatements::new(0);
-        // A forwarded client Parse, then an injected re-prepare (distinct
-        // canonicals so the second is a cache miss).
-        assert!(matches!(
-            ps.note_client_parse("a"),
-            ClientParse::Forward { .. }
-        ));
-        assert!(matches!(ps.note_reprepare("b"), Reprepare::Prepare { .. }));
-        assert_eq!(ps.next_parse_reply(), Reply::Forward);
-        assert_eq!(ps.next_parse_reply(), Reply::Suppress);
-        // Nothing left — default to forwarding so a stray reply surfaces.
-        assert_eq!(ps.next_parse_reply(), Reply::Forward);
-    }
-
-    #[test]
-    fn cache_hit_synthesizes_without_recording() {
-        let mut ps = PreparedStatements::new(0);
-        ps.note_client_parse("a");
-        ps.next_parse_reply(); // confirm "a"
-        // Re-parsing "a" is a cache hit — answered synthetically, no reply queued.
-        assert!(matches!(ps.note_client_parse("a"), ClientParse::Synthesize));
-        assert!(matches!(ps.note_reprepare("a"), Reprepare::AlreadyPrepared));
-        assert_eq!(ps.next_parse_reply(), Reply::Forward); // queue empty
-    }
-
-    #[test]
-    fn eviction_returns_victim_and_suppresses_its_close() {
-        let mut ps = PreparedStatements::new(1);
-        assert!(matches!(
-            ps.note_client_parse("a"),
-            ClientParse::Forward { eviction: None }
-        ));
-        ps.next_parse_reply();
-        // Preparing "b" evicts "a".
-        assert!(matches!(
-            ps.note_client_parse("b"),
-            ClientParse::Forward { eviction: Some(v) } if v == "a"
-        ));
-        // The eviction Close's CloseComplete is suppressed.
-        assert_eq!(ps.next_close_reply(), Reply::Suppress);
-    }
-
-    #[test]
-    fn close_replies_disambiguate_portal_and_eviction() {
-        let mut ps = PreparedStatements::new(1);
-        ps.note_client_parse("a");
-        ps.next_parse_reply();
-        // A client portal Close (forward), then a Parse that evicts "a"
-        // (suppress) — both are CloseComplete on the wire, so order is all
-        // that tells them apart.
-        ps.note_portal_close();
-        ps.note_client_parse("b");
-        assert_eq!(ps.next_close_reply(), Reply::Forward);
-        assert_eq!(ps.next_close_reply(), Reply::Suppress);
-    }
-
-    #[test]
-    fn error_rolls_back_unconfirmed_parses_only() {
-        let mut ps = PreparedStatements::new(0);
-        // "a" prepared and confirmed by its ParseComplete.
-        ps.note_client_parse("a");
-        assert_eq!(ps.next_parse_reply(), Reply::Forward);
-        // "b" optimistically inserted, not yet confirmed.
-        ps.note_reprepare("b");
-        // The backend errors: "b" rolls back, "a" stays.
-        ps.roll_back_after_error();
-        assert!(
-            matches!(ps.note_client_parse("a"), ClientParse::Synthesize),
-            "confirmed statement should survive the rollback"
-        );
-        assert!(
-            matches!(ps.note_client_parse("b"), ClientParse::Forward { .. }),
-            "unconfirmed statement should be rolled back"
-        );
-    }
-
-    #[test]
-    fn discard_all_clears_the_cache() {
-        let mut ps = PreparedStatements::new(0);
-        ps.note_client_parse("a");
-        ps.next_parse_reply();
-        ps.discard_all();
-        assert!(
-            matches!(ps.note_client_parse("a"), ClientParse::Forward { .. }),
-            "DISCARD ALL should clear the cache"
-        );
-    }
-
-    #[test]
-    fn reset_pending_clears_dispositions_not_cache() {
-        let mut ps = PreparedStatements::new(1);
-        ps.note_reprepare("a"); // parse reply: Suppress
-        ps.note_reprepare("b"); // evicts "a": close reply Suppress; parse reply Suppress
-        ps.reset_pending();
-        // Pending dispositions cleared — both default back to Forward.
-        assert_eq!(ps.next_parse_reply(), Reply::Forward);
-        assert_eq!(ps.next_close_reply(), Reply::Forward);
-        // But the cache itself persists across the boundary.
-        assert!(matches!(ps.note_reprepare("b"), Reprepare::AlreadyPrepared));
+    fn a_cache_without_a_limit_keeps_every_statement() {
+        let mut statements = PreparedStatements::new(0);
+        statements.insert("a".into());
+        assert_eq!(statements.evict(1), None);
+        assert!(statements.touch("a"));
     }
 }

@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use tokio::time::timeout;
 
 use super::server::ServerConn;
-use crate::proto::backend::{self, Fields, Status};
+use crate::proto::backend::{self, Fields};
 use crate::proto::frontend;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -42,11 +42,10 @@ async fn restore(conn: &mut ServerConn) -> anyhow::Result<()> {
         "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *; \
          SELECT '{value}', pg_catalog.pg_advisory_unlock_all(); DISCARD SEQUENCES; DISCARD TEMP;"
     );
-    conn.statements.reset_pending();
     if std::mem::take(&mut conn.ran_prepare) {
         text.push_str(" DEALLOCATE ALL");
-        conn.statements.discard_all();
     }
+    conn.make_room(0).await?;
     conn.send(frontend::query(text.as_bytes())).await?;
 
     let mut proven = false;
@@ -60,11 +59,11 @@ async fn restore(conn: &mut ServerConn) -> anyhow::Result<()> {
                 proven |= backend::values(&frame)?.first().and_then(Option::as_deref)
                     == Some(value.as_bytes());
             }
-            backend::READY_FOR_QUERY => match Status::read(&frame)? {
-                Status::Idle if proven => return Ok(()),
-                Status::Idle => {}
-                status => bail!("the session stays in {status:?}"),
-            },
+            backend::READY_FOR_QUERY => {
+                ensure!(proven, "the reply belongs to another query");
+                ensure!(conn.at_rest(), "the session is not at rest");
+                return Ok(());
+            }
             backend::ERROR_RESPONSE => bail!("{}", Fields::read(&frame).message()),
             _ => {}
         }

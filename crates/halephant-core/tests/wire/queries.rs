@@ -170,3 +170,15 @@ async fn a_function_call() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn three_queries_in_a_single_write() {
+    compare(async |client| {
+        client
+            .send(["select 'first'", "select 'second'", "select 'third'"].map(query))
+            .await;
+        client.ready(3).await
+    })
+    .await;
+}

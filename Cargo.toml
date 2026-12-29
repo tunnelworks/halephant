@@ -81,6 +81,7 @@ tracing-opentelemetry = "0.32"
 
 # Tests
 postgres-protocol = "0.6.13"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 # Internal crates
 halephant-core = { version = "0.11.0", path = "crates/halephant-core" }

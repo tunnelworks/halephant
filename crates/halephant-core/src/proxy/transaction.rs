@@ -16,7 +16,7 @@ use tracing::{Instrument, debug, field, info_span, trace, warn};
 use crate::clients::{ClientGuard, ClientState};
 use crate::config::cluster::pool::ListenMode;
 use crate::config::otel::QueryText;
-use crate::connections::server::{Reply, ServerConn};
+use crate::connections::server::ServerConn;
 use crate::errors::ProtocolError;
 use crate::listener::ClientNotifications;
 use crate::o11y;
@@ -27,18 +27,8 @@ use crate::proto::frontend::{self, Parse};
 use crate::proxy::intercept::{
     handle_close_intercept, handle_deallocate_intercept, handle_listen_intercept,
 };
-use crate::proxy::prepared::{ClientPrepared, PreparedGuard, rewrite_outbound};
+use crate::proxy::prepared::{self, ClientPrepared, PreparedGuard};
 use crate::sql;
-
-/// Forgets the prepared statements of the backend that a `DISCARD ALL` ends.
-fn track_discard_all(stmt: &sql::Statement, server: &mut ServerConn) {
-    if let sql::Statement::Discard {
-        target: sql::DiscardTarget::All,
-    } = stmt
-    {
-        server.statements.discard_all();
-    }
-}
 
 /// Why we returned from the active forwarding state.
 enum Release {
@@ -103,6 +93,17 @@ async fn forward_loop(
                     Some(msg) if msg.tag == frontend::TERMINATE => {
                         trace!("client sent Terminate (idle)");
                         return Ok(());
+                    }
+                    // PostgreSQL drops what is left of a copy that failed.
+                    Some(msg) if matches!(
+                        msg.tag,
+                        frontend::FLUSH
+                            | frontend::COPY_DATA
+                            | frontend::COPY_DONE
+                            | frontend::COPY_FAIL
+                    ) => {}
+                    Some(msg) if msg.tag == frontend::SYNC => {
+                        client.send(backend::ready_for_query(Status::Idle)).await?;
                     }
                     Some(msg) => {
                         // Classify the SQL body once — every intercept and
@@ -197,32 +198,10 @@ async fn forward_loop(
 
                 let mut tracker = o11y::spans::StatementTracker::new(query_text);
 
-                // Track DISCARD ALL and rewrite/send the first message.
-                // A first message that is itself a `Sync` ends its
-                // (empty) batch immediately, so the inner loop must wait
-                // for that `Sync`'s `ReadyForQuery` before reading any
-                // pipelined follow-on messages (which belong to the next
-                // transaction and need a fresh checkout).
                 tracker.on_client_msg(&first_msg, |name| {
                     resolve_stmt_query(name, client_prepared, pools)
                 })?;
-                // Only a simple-protocol Query executes immediately.
-                if first_msg.tag == frontend::QUERY {
-                    track_discard_all(&first_stmt, guard.conn());
-                }
-                // Derive the batch boundary from what actually reaches the
-                // backend, not the raw message: if `rewrite_outbound`
-                // suppresses the `Sync` (returns `None`), no `ReadyForQuery`
-                // is owed and the gate must stay open. Mirrors the inner-loop
-                // check below and eliminates the coupling to the raw message.
-                let mut first_ends_batch = false;
-                if let Some(first_msg) =
-                    rewrite_outbound(first_msg, client_prepared, guard.conn(), pools, client)
-                        .await?
-                {
-                    first_ends_batch = first_msg.tag == frontend::SYNC;
-                    guard.conn().send(first_msg).await?;
-                }
+                prepared::forward(first_msg, client_prepared, guard.conn(), pools).await?;
                 debug!("transaction started");
 
                 // Forward until the transaction completes (ReadyForQuery Idle).
@@ -236,7 +215,6 @@ async fn forward_loop(
                     pools,
                     txn_read_only,
                     &mut tracker,
-                    first_ends_batch,
                 )
                 .await
             }
@@ -282,40 +260,12 @@ async fn forward_until_idle(
     pools: &Arc<PoolManager>,
     txn_read_only: bool,
     tracker: &mut o11y::spans::StatementTracker,
-    awaiting_ready: bool,
 ) -> anyhow::Result<Release> {
-    // While `awaiting_ready` is set, a `Sync` has been forwarded and the
-    // backend owes a `ReadyForQuery`; we must NOT read further client
-    // messages, because a client that pipelines batches has the *next*
-    // transaction's messages already buffered, and forwarding them onto
-    // this (about-to-be-checked-in) backend would strand their responses
-    // when this batch's `ReadyForQuery(Idle)` returns us to the pool.
-    let mut awaiting_ready = awaiting_ready;
-    // The transaction status carried by the most recent `ReadyForQuery`
-    // from this backend, or `None` before the first one arrives this
-    // checkout. Both transaction-scoped decisions below derive from it:
-    //
-    // - The `Sync` gate stays engaged unless `is_some_and(|s| s != Idle)`:
-    //   a real `ReadyForQuery(InTransaction | Failed)` confirms an explicit
-    //   `BEGIN`…`COMMIT` holds this backend until the transaction ends, so
-    //   cross-`Sync` read-ahead is safe and the gate is skipped to keep
-    //   intra-transaction pipelining. `None` must not relax the gate:
-    //   before any `ReadyForQuery` the session may be autocommit, and
-    //   reading past the first batch's `Sync` would strand the next
-    //   batch's responses.
-    // - Synthetic responses for intercepted client messages advertise
-    //   `unwrap_or(InTransaction)`: we entered this function after sending
-    //   the first message of a new transaction — even if no server
-    //   response has arrived yet (the client may have pipelined a
-    //   BEGIN + LISTEN), the expected post-first-message state is
-    //   in-transaction. The server's eventual `ReadyForQuery` replaces
-    //   the default with the real status, including `Failed`.
-    let mut last_rfq: Option<Status> = None;
     let params_at_start = Arc::clone(&server.params);
 
     loop {
         tokio::select! {
-            msg = client.next(), if !awaiting_ready => match msg.transpose()? {
+            msg = client.next(), if server.owed.gate_open() => match msg.transpose()? {
                 Some(msg) if msg.tag == frontend::TERMINATE => {
                     trace!("client sent Terminate (in transaction)");
                     return Ok(Release::ClientDone);
@@ -331,43 +281,29 @@ async fn forward_until_idle(
                     // verbatim.
                     let simple_query = msg.tag == frontend::QUERY;
 
-                    // Multiplex: intercept LISTEN/UNLISTEN even mid-transaction.
-                    if simple_query
-                        && listen_mode == ListenMode::Multiplex
-                        && handle_listen_intercept(
-                            &stmt,
-                            notifications,
-                            client,
-                            last_rfq.unwrap_or(Status::InTransaction),
-                        )
-                        .await?
-                    {
-                        continue;
-                    }
+                    // Ahead of a reply that the server owes, a made-up one would be out of order.
+                    if simple_query && server.owed.between_cycles() {
+                        let status = server.owed.status();
 
-                    // Reject read-write overrides on read-only transactions.
-                    if txn_read_only && stmt.is_read_write_override() {
-                        reject_read_write(client, Status::InTransaction).await?;
-                        continue;
-                    }
+                        // Multiplex: intercept LISTEN/UNLISTEN even mid-transaction.
+                        if listen_mode == ListenMode::Multiplex
+                            && handle_listen_intercept(&stmt, notifications, client, status).await?
+                        {
+                            continue;
+                        }
 
-                    // Intercept Close for named statements.
-                    if handle_close_intercept(&msg, client_prepared, client, pools).await? {
-                        continue;
-                    }
+                        // Reject read-write overrides on read-only transactions.
+                        if txn_read_only && stmt.is_read_write_override() {
+                            reject_read_write(client, status).await?;
+                            continue;
+                        }
 
-                    // Intercept DEALLOCATE queries.
-                    if simple_query
-                        && handle_deallocate_intercept(
-                            &stmt,
-                            client_prepared,
-                            client,
-                            pools,
-                            last_rfq.unwrap_or(Status::InTransaction),
-                        )
-                        .await?
-                    {
-                        continue;
+                        // Intercept DEALLOCATE queries.
+                        if handle_deallocate_intercept(&stmt, client_prepared, client, pools, status)
+                            .await?
+                        {
+                            continue;
+                        }
                     }
 
                     // Pin mode: detect LISTEN/UNLISTEN for pinning.
@@ -390,37 +326,15 @@ async fn forward_until_idle(
                     // Record statement span before rewriting.
                     tracker.on_client_msg(&msg, |name| resolve_stmt_query(name, client_prepared, pools))?;
 
-                    // Track DISCARD ALL (simple protocol only — a Parse-carried
-                    // statement hasn't executed) and rewrite prepared statement names.
-                    if simple_query {
-                        track_discard_all(&stmt, server);
-                    }
-                    if let Some(msg) = rewrite_outbound(msg, client_prepared, server, pools, client).await? {
-                        // A `Sync` ends the current extended-protocol batch.
-                        // In autocommit the next `ReadyForQuery(Idle)` checks
-                        // this backend in, so stop reading the client until it
-                        // arrives — otherwise a pipelining client's next batch
-                        // is read ahead onto this backend and stranded. Inside
-                        // an explicit transaction the backend is held to
-                        // COMMIT, so read-ahead is safe and the gate is skipped.
-                        let in_explicit_txn = last_rfq.is_some_and(|s| s != Status::Idle);
-                        if msg.tag == frontend::SYNC && !in_explicit_txn {
-                            awaiting_ready = true;
-                        }
-                        trace!(?msg, "client -> server");
-                        server.send(msg).await?;
-                    }
+                    prepared::forward(msg, client_prepared, server, pools).await?;
                 }
                 None => return Ok(Release::ClientDone),
             },
             msg = server.next() => match msg? {
                 Some(msg) if msg.tag == backend::READY_FOR_QUERY => {
-                    let status = Status::read(&msg)?;
-                    // The batch's boundary arrived — resume reading the client.
-                    awaiting_ready = false;
-                    last_rfq = Some(status);
                     tracker.drain();
-                    let ends = status == Status::Idle && !*pinned;
+                    let idle = server.owed.between_cycles() && server.owed.status() == Status::Idle;
+                    let ends = idle && !*pinned;
                     if ends {
                         // The reset takes back what the client set, and its reports stay inside.
                         for (name, report) in params_at_start.iter() {
@@ -442,32 +356,7 @@ async fn forward_until_idle(
                 }
                 Some(msg) if msg.tag == backend::ERROR_RESPONSE => {
                     tracker.on_error(&Fields::read(&msg).message());
-                    // The error aborts the extended-protocol batch: every
-                    // message after it is skipped, so any Parse halephant
-                    // recorded optimistically will never be confirmed. Roll
-                    // those inserts back so the pooled connection doesn't
-                    // claim statements the backend never prepared.
-                    server.statements.roll_back_after_error();
                     client.send(msg).await?;
-                }
-                Some(msg) if msg.tag == backend::PARSE_COMPLETE => {
-                    // A ParseComplete answers a Parse halephant either
-                    // forwarded for the client (deliver it) or injected to
-                    // re-prepare on the client's behalf (swallow it). The
-                    // disposition was recorded in send order when the Parse
-                    // went out.
-                    match server.statements.next_parse_reply() {
-                        Reply::Suppress => trace!("suppressing injected ParseComplete"),
-                        Reply::Forward => client.send(msg).await?,
-                    }
-                }
-                Some(msg) if msg.tag == backend::CLOSE_COMPLETE => {
-                    // Likewise for CloseComplete: forward the client's portal
-                    // closes, swallow halephant's LRU-eviction closes.
-                    match server.statements.next_close_reply() {
-                        Reply::Suppress => trace!("suppressing injected CloseComplete"),
-                        Reply::Forward => client.send(msg).await?,
-                    }
                 }
                 Some(msg) => {
                     trace!(?msg, "server -> client");

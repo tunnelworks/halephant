@@ -13,13 +13,16 @@ pub const BACKEND_KEY_DATA: u8 = b'K';
 pub const BIND_COMPLETE: u8 = b'2';
 pub const CLOSE_COMPLETE: u8 = b'3';
 pub const COMMAND_COMPLETE: u8 = b'C';
+pub const COPY_IN_RESPONSE: u8 = b'G';
 pub const DATA_ROW: u8 = b'D';
 pub const EMPTY_QUERY_RESPONSE: u8 = b'I';
 pub const ERROR_RESPONSE: u8 = b'E';
+pub const NO_DATA: u8 = b'n';
 pub const NOTICE_RESPONSE: u8 = b'N';
 pub const NOTIFICATION_RESPONSE: u8 = b'A';
 pub const PARAMETER_STATUS: u8 = b'S';
 pub const PARSE_COMPLETE: u8 = b'1';
+pub const PORTAL_SUSPENDED: u8 = b's';
 pub const READY_FOR_QUERY: u8 = b'Z';
 pub const ROW_DESCRIPTION: u8 = b'T';
 

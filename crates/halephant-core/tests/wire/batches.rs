@@ -1,6 +1,6 @@
 //! Batches of the extended protocol.
 
-use postgres_protocol::message::backend::ROW_DESCRIPTION_TAG;
+use postgres_protocol::message::backend::{COMMAND_COMPLETE_TAG, ROW_DESCRIPTION_TAG};
 
 use crate::compare::compare;
 use crate::message::*;
@@ -159,6 +159,67 @@ async fn a_portal_in_pieces() {
                 query("rollback"),
             ])
             .await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn a_query_ahead_of_an_open_batch() {
+    compare(async |client| {
+        client
+            .send([
+                query("select 'query'"),
+                parse("", "select 'batch'"),
+                bind("", "", &[]),
+                execute("", 0),
+                flush(),
+            ])
+            .await;
+        let mut replies = client.ready(1).await;
+        replies.extend(client.until(COMMAND_COMPLETE_TAG).await);
+        replies.extend(client.ask([sync()]).await);
+        replies
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn the_end_of_a_transaction_and_the_next_batch_in_a_single_write() {
+    compare(async |client| {
+        let mut replies = client.ask([query("begin")]).await;
+        client
+            .send([query("rollback"), batch("select 'next'", &[])])
+            .await;
+        replies.extend(client.ready(2).await);
+        replies
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn replies_keep_the_order_of_their_messages() {
+    compare(async |client| {
+        let run = [parse("", "select 1"), bind("", "", &[]), execute("", 0)].concat();
+        let close = [parse("s", "select 2"), close(STATEMENT, "s"), sync()].concat();
+        client.ask([[run.clone(), run, close].concat()]).await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the servers of tests/compose.yml"]
+async fn a_skipped_message_draws_no_reply() {
+    compare(async |client| {
+        let skipped = [
+            bind("", "unknown", &[]),
+            parse("", "select 1"),
+            close(STATEMENT, "s"),
+            sync(),
+        ];
+        client.ask([batch("select 1", &[]), skipped.concat()]).await
     })
     .await;
 }
